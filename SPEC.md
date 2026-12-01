@@ -132,10 +132,10 @@ Optional: `sudo apt install dvgrab` for testing outside Kodi.
 
 ## Milestones
 
-1. **M0, manual proof** (no add-on): add the udev rule, plug in a camera, run
+1. ✅ **M0, manual proof** (no add-on, done 2026-12-01): add the udev rule, plug in a camera, run
    `ffmpeg -f iec61883 -i auto -c copy -f mpegts udp://127.0.0.1:12345` and play the URL
    in Kodi. If that shows a picture, everything else is packaging.
-2. **M1, MVP add-on**: start/stop, HDV copy mode, notifications.
+2. ✅ **M1, MVP add-on** (0.1.x, done 2026-12-01): start/stop, HDV copy mode, notifications.
 3. **M2**: DV transcode and Auto mode, settings, camera GUID selection.
 4. **M3**: auto-restart on stream loss or format change, latency tuning, icon/fanart,
-   GitHub release zip (installed via *Install from zip file*).
+   GitHub release zip (installed via *Install from zip file*). Icon done in 0.1.1.
