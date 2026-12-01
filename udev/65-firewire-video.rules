@@ -1,0 +1,3 @@
+# Let the 'video' group (Kodi user) open all FireWire nodes, including the local
+# controller node that libraw1394/libiec61883 needs for isochronous receive.
+SUBSYSTEM=="firewire", KERNEL=="fw*", GROUP="video", MODE="0660"

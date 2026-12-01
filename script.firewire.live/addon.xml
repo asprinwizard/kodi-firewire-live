@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="script.firewire.live" name="FireWire Live" version="0.1.0" provider-name="aspdenr">
+  <requires>
+    <import addon="xbmc.python" version="3.0.1"/>
+  </requires>
+  <extension point="xbmc.python.script" library="default.py">
+    <provides>video executable</provides>
+  </extension>
+  <extension point="xbmc.addon.metadata">
+    <summary lang="en_GB">Play a FireWire (HDV/DV) camera full screen</summary>
+    <description lang="en_GB">Captures the live stream from an IEEE 1394 / i.LINK camcorder using ffmpeg's iec61883 input and plays it full screen, turning the Kodi box into a FireWire-to-HDMI converter.</description>
+    <platform>linux</platform>
+    <license>MIT</license>
+    <source>https://github.com/asprinwizard/kodi-firewire-live</source>
+    <assets>
+      <icon>resources/icon.png</icon>
+    </assets>
+  </extension>
+</addon>

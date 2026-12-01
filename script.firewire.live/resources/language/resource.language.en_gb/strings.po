@@ -1,0 +1,36 @@
+msgid ""
+msgstr ""
+"Language: en_GB\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "#30000"
+msgid "General"
+msgstr ""
+
+msgctxt "#30001"
+msgid "Stream mode"
+msgstr ""
+
+msgctxt "#30002"
+msgid "Auto"
+msgstr ""
+
+msgctxt "#30003"
+msgid "HDV (stream copy)"
+msgstr ""
+
+msgctxt "#30004"
+msgid "DV (transcode to MPEG-2)"
+msgstr ""
+
+msgctxt "#30005"
+msgid "Loopback UDP port"
+msgstr ""
+
+msgctxt "#30006"
+msgid "ffmpeg path"
+msgstr ""
+
+msgctxt "#30007"
+msgid "Camera GUID (blank = first found)"
+msgstr ""
