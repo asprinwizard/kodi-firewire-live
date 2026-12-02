@@ -1,16 +1,24 @@
 # FireWire Live for Kodi
 
-A Kodi add-on that plays a FireWire (IEEE 1394 / i.LINK) HDV or DV camcorder full screen.
-Plug an old HDV camera into a Kodi box's FireWire card, and the box's HDMI output carries
-the camera picture and sound. That makes the Kodi box a FireWire-to-HDMI converter for
-cameras that have no HDMI, e.g. to feed an HDMI capture device.
+A Kodi add-on that plays a FireWire (IEEE 1394 / i.LINK) HDV or DV camcorder full screen,
+and records it losslessly. Plug an old HDV camera into a Kodi box's FireWire card, and the
+box's HDMI output carries the camera picture and sound. That makes the Kodi box a
+FireWire-to-HDMI converter for cameras that have no HDMI, e.g. to feed an HDMI capture
+device.
 
 ```
-HDV camera ──FireWire──▶ ffmpeg (iec61883) ──MPEG-TS over local UDP──▶ Kodi player ──HDMI──▶ TV / capture
+HDV/DV camera ──FireWire──▶ ffmpeg (iec61883) ──MPEG-TS over local UDP──▶ Kodi player ──HDMI──▶ TV / capture
+                                    └──▶ recording (.mkv for HDV, .dv for DV)
 ```
 
-HDV is stream-copied (no re-encode, no quality loss, almost no CPU). DV is converted to
-MPEG-2 on the fly. See [SPEC.md](SPEC.md) for the design.
+- **HDV** is stream-copied: no re-encode, no quality loss, almost no CPU.
+- **DV** is converted to MPEG-2 for display, but recorded as the original DV.
+- The add-on asks the camera whether it's sending HDV or DV, and follows tapes that switch
+  between the two.
+- The screen stays clean: no Kodi menus or OSD on top of the picture, only a red dot and
+  counter while recording.
+
+See [SPEC.md](SPEC.md) for the design.
 
 ## Requirements
 
@@ -19,6 +27,7 @@ MPEG-2 on the fly. See [SPEC.md](SPEC.md) for the design.
 - Kodi 21 (Omega) or later
 - `ffmpeg` built with `--enable-libiec61883`. Check with `ffmpeg -devices | grep iec61883`.
   Debian 13's packaged ffmpeg has it.
+- `libraw1394` and `libavc1394` (pulled in by ffmpeg's iec61883 support)
 
 ## Install
 
@@ -34,7 +43,16 @@ sudo udevadm control --reload && sudo udevadm trigger -s firewire
 The user Kodi runs as must be in the `video` group (`id kodi`). With a camera connected,
 `ls -l /dev/fw*` should show `crw-rw---- root video` for every node.
 
-### 2. Install the add-on
+### 2. Create the recordings folder (once, needs root)
+
+```sh
+sudo install -d -o kodi -g video -m 2775 /srv/firewire-live
+```
+
+Anyone in the `video` group can then copy recordings off. To use a different folder, set
+*Recording folder* in the add-on settings.
+
+### 3. Install the add-on
 
 Download `script.firewire.live-<version>.zip` from
 [Releases](https://github.com/asprinwizard/kodi-firewire-live/releases), or build it
@@ -55,37 +73,78 @@ yourself with `./build.sh`, which needs only `python3` and writes to `dist/`. Th
 1. Connect the camera and power it on.
 2. Put it in **play (VCR) mode**. Some models also send live video over FireWire in
    camera mode.
-3. Set the camera's **i.LINK output to HDV**. Many HDV cameras have an "i.LINK conv" or
-   "HDV→DV" menu setting.
+3. Set the camera's **i.LINK output to HDV** for HD tapes. Many HDV cameras have an
+   "i.LINK conv" or "HDV→DV" menu setting.
 4. Open **FireWire Live** from *Add-ons* (Video or Program add-ons), or run
    `kodi-send --action="RunAddon(script.firewire.live)"`.
-5. The picture appears full screen after 1–3 seconds of buffering. Press **Stop** to end;
-   this also stops ffmpeg.
+5. The screen goes black with a small status line until the picture arrives, normally
+   within a few seconds.
 
-Kodi tips for clean capture:
-- Turn on *Settings → Player → Videos → Adjust display refresh rate* so PAL HDV
-  plays out at 50/25 Hz.
-- 1080i HDV is deinterlaced by Kodi; check *Deinterlace* in the video OSD settings.
-- Don't touch the remote during a take, so no OSD appears on the output.
+| Remote button | Action |
+|---|---|
+| ● Record | Start/stop recording. A red dot and `HH:MM:SS` counter appear top right. |
+| Stop or Back | Exit (also stops any recording) |
+| anything else | Ignored, so no menus or OSD can appear on the output |
+
+If the tape changes between HDV and DV, the add-on restarts the stream automatically.
+A recording carries on into a new file, and the counter keeps running.
+
+### Display refresh rate
+
+If Kodi's *Adjust display refresh rate* is on, Kodi normally switches the HDMI output on
+every playback start and stop. Each switch blanks the TV or capture device for a moment.
+For the session, the add-on sets it to *On start*: one switch when the first picture
+appears, then none, even across tape format changes. Your setting is restored when you
+exit. It's also restored on the next run if Kodi crashed mid-session.
+
+### Recordings
+
+Files are named by date and time, e.g. `2026-12-01_214146.mkv`, in `/srv/firewire-live`.
+
+| Source | File | Contents |
+|---|---|---|
+| HDV | `.mkv` | The camera's MPEG-2 video and MPEG audio, bit-for-bit (stream copy). Starts on a GOP boundary. |
+| DV | `.dv` | Raw DV frames exactly as on tape |
+
+HDV goes into MKV rather than `.m2t` because Kodi knows an MKV's frame rate up front. It
+then switches the display refresh rate *before* playback starts. With `.m2t`, Kodi only
+switches about 4 s in, blanking the screen mid-playback.
+
+To play recordings in Kodi, add the folder as a video source: *Videos → Files → Add
+videos… → `/srv/firewire-live/`*, content type **None**. Stop FireWire Live first:
+playing a file ends the live session.
+
+For editors that don't open MKV (Premiere Pro, Final Cut), re-wrap to `.m2t` losslessly:
+
+```sh
+ffmpeg -i 2026-12-01_214146.mkv -map 0 -c copy -f mpegts 2026-12-01_214146.m2t
+```
 
 ## Settings
 
 | Setting | Default | Notes |
 |---|---|---|
-| Stream mode | Auto | Auto tries HDV stream copy, then falls back to DV transcode. You can also force HDV (copy) or DV (transcode to MPEG-2). |
+| Stream mode | Auto (ask the camera) | Auto asks the camera what it's sending, and keeps checking every second. You can also force HDV (copy) or DV (transcode to MPEG-2 for display). |
+| Recording folder | `/srv/firewire-live` | Must be writable by the Kodi user |
 | Loopback UDP port | 12345 | Local port between ffmpeg and Kodi |
 | ffmpeg path | `/usr/bin/ffmpeg` | |
 | Camera GUID | blank | Blank uses the first camera found. Set it if several are daisy-chained. |
 
 ## Troubleshooting
 
-| Message | Fix |
+The add-on writes a log to **`/tmp/firewire-live.log`**, readable without root. Kodi's own
+log (`~kodi/.kodi/temp/kodi.log`) has the same lines.
+
+| On screen | Fix |
 |---|---|
-| No FireWire controller found | FireWire card or driver missing. Check `lspci \| grep -i firewire` and `lsmod \| grep firewire`. |
-| No camera detected | Only the card's own node (`/dev/fw0`) exists. Check the cable and camera power, and put the camera in play mode. |
-| No permission on /dev/fw… | Install the udev rule (step 1) and check the Kodi user is in `video`. |
-| ffmpeg not found | Install ffmpeg, or set *ffmpeg path* in the add-on settings. |
-| Camera stream failed to start / No video from camera | The camera isn't sending video. Check play mode and the i.LINK HDV setting. ffmpeg's errors are in the Kodi debug log (`~kodi/.kodi/temp/kodi.log`). |
+| Connect a FireWire camera | No camera found on the bus. Check the cable and camera power, and put it in play mode. |
+| Waiting for HDV/DV signal… | The camera is connected but not sending, e.g. the tape is stopped or paused. While it waits, the add-on retries and resets the FireWire bus every ~10 s. |
+| ffmpeg error: … | See the log. *Permission denied* means the udev rule (install step 1) is missing. |
+| Notification: cannot open FireWire port | Same: install the udev rule and check the Kodi user is in `video`. |
+| Notification: Cannot record to … | Create the recordings folder (install step 2), or fix its permissions. |
+
+If a camera stops sending after a format change, the add-on resets the FireWire bus itself.
+That has the same effect as unplugging and re-plugging the cable.
 
 To test outside the add-on, with the camera playing:
 
@@ -97,10 +156,17 @@ kodi-send --action="PlayMedia(udp://@127.0.0.1:12345)"
 
 ## Development
 
-- `script.firewire.live/`: the add-on (`default.py`, `addon.xml`, settings, strings, icon)
+- `script.firewire.live/default.py`: Kodi side. Supervisor loop, overlay (record
+  indicator, input capture), refresh-rate handling.
+- `script.firewire.live/resources/lib/firewire.py`: camera discovery, HDV/DV query (AV/C)
+  and bus reset via `libraw1394`/`libavc1394` (ctypes). No Kodi imports: run
+  `python3 firewire.py` to see the camera and its mode, or `python3 firewire.py reset`.
+- `script.firewire.live/resources/lib/capture.py`: ffmpeg process, UDP feed and
+  recording. No Kodi imports: `python3 capture.py hdv|dv FILE PORT FOLDER SECONDS` replays
+  a file as if it came from a camera and records part of it.
 - `build.sh`: packages `dist/script.firewire.live-<version>.zip`
-- `tools/make_icon.py`: draws `resources/icon.png` with Pillow
-  (`python3 tools/make_icon.py script.firewire.live/resources/icon.png`)
+- `tools/make_icon.py`, `tools/make_media.py`: draw the icon and overlay graphics with
+  Pillow
 - `udev/65-firewire-video.rules`: device permissions
 
 Bump `version` in `addon.xml` for every release so Kodi picks up the change.

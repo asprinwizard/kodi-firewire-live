@@ -31,25 +31,51 @@ Kodi can't read a FireWire device directly, but its player plays live MPEG-TS
 over UDP without trouble. So the add-on works like this:
 
 ```
-HDV camera ──1394──▶ ffmpeg -f iec61883 ──MPEG-TS over udp://127.0.0.1──▶ Kodi player (full screen) ──HDMI──▶ capture
+HDV camera ──1394──▶ ffmpeg -f iec61883 ──stdout──▶ add-on ──MPEG-TS over udp://127.0.0.1──▶ Kodi player (full screen) ──HDMI──▶ capture
+                                                       └──▶ recording (.mkv / .dv)
 ```
 
 1. The user starts **FireWire Live** from the Programs/Video add-ons menu.
-2. The add-on checks that a camera node exists (`/sys/bus/firewire/devices/fw*` other
-   than the local controller) and that it can open the device nodes.
-3. It starts `ffmpeg` as a child process:
+2. The add-on finds the camera on the FireWire bus and asks it over AV/C
+   (`OUTPUT SIGNAL MODE`, the same query ffmpeg uses) whether it is sending HDV or DV.
+   This uses `libraw1394`/`libavc1394` through ctypes (`resources/lib/firewire.py`).
+3. It starts `ffmpeg` as a child process with `-dvtype hdv|dv`. ffmpeg writes to a pipe,
+   and the add-on forwards that to Kodi over UDP (and to a file while recording):
    - **HDV** (the usual case): the camera already sends an MPEG-2 transport stream
      (MPEG-2 video at 1440×1080i or 1280×720p, plus MPEG-1 Layer II audio). ffmpeg
      **stream-copies** it (`-c copy -f mpegts`), so there's no re-encode, almost no
      CPU use, and no quality loss.
-   - **DV (SD)**: `dvvideo` can't go into MPEG-TS, so it's transcoded to
-     high-bitrate MPEG-2 plus MP2 audio. That's cheap on any x86 CPU.
-   - **Auto** (default): try copy first; if ffmpeg exits with a codec/muxer
-     error, retry in DV transcode mode.
+   - **DV (SD)**: `dvvideo` can't go into MPEG-TS (ffmpeg muxes it as an unplayable
+     private data stream, without an error, which is why 0.1's "try copy first" Auto
+     mode failed on DV). So DV is transcoded to high-bitrate MPEG-2 plus MP2 for
+     display. A second ffmpeg output carries the raw DV frames for recording.
 4. Kodi plays `udp://@127.0.0.1:<port>` with `xbmc.Player()`, which goes full
-   screen automatically.
-5. When the user presses Stop (or Kodi exits, or ffmpeg dies), the add-on
-   kills ffmpeg and cleans up.
+   screen automatically. A transparent overlay dialog sits on top: it takes all remote
+   input (so Kodi's OSD can't appear), shows the recording indicator, and shows a
+   black status screen when there's no picture.
+5. A supervisor loop restarts the capture when the camera's signal mode changes
+   (polled every second), ffmpeg exits, or the stream stalls for 5 s.
+6. ffmpeg is stopped with SIGINT so libiec61883 releases the camera's isochronous
+   connection. If ffmpeg has to be killed (it blocks when the camera stops sending),
+   the connection is left open and the camera won't stream again until a bus reset.
+   The add-on then resets the bus itself (`raw1394_reset_bus`), which has the same effect
+   as re-plugging the cable.
+
+### Recording
+
+The ● Record button (Kodi action `Record`, id 170) toggles recording into
+`/srv/firewire-live` (setting). Recording is lossless:
+
+- **HDV → `.mkv`**: the TS is cut at the first video packet containing an MPEG-2
+  sequence header (a GOP start). The latest PAT/PMT go in front, and the result is
+  piped through a stream-copy ffmpeg into Matroska. MKV rather than `.m2t`: Kodi
+  doesn't trust a TS file's frame rate, so with *Adjust display refresh rate* it
+  plays at the GUI rate and switches about 4 s in, blanking the screen. With MKV it
+  switches before the first frame (measured on media08: 4.2 s vs 0.2 s).
+- **DV → `.dv`**: raw DV frames, written in whole frames (144000 bytes PAL /
+  120000 NTSC, from the DSF bit in the first DIF block).
+- A format change mid-recording starts a new file. The on-screen counter keeps
+  running.
 
 Kodi handles everything else:
 - **Interlacing**: 1080i HDV gets deinterlaced by Kodi's video settings (set
@@ -57,10 +83,15 @@ Kodi handles everything else:
   set Kodi's output resolution to 1080i and turn deinterlacing off instead.
 - **Aspect ratio**: HDV 1440×1080 is anamorphic 16:9. The aspect flag is in the
   MPEG-2 sequence header and Kodi honours it.
-- **Refresh rate**: enable *Adjust display refresh rate* in Kodi so the output
-  runs at 50/25 Hz for PAL HDV (no judder in the capture).
-- **OSD**: Kodi only shows the OSD on input. For a clean capture, don't touch the
-  remote during the take, or hide the "buffering" notification (see below).
+- **Refresh rate**: with *Adjust display refresh rate* on, Kodi switches the HDMI
+  output on each playback start (and, with *Always*, back on each stop). Every
+  switch blanks the capture device for a second or two, and the add-on restarts
+  playback on every tape format change. For the session the add-on sets the
+  setting to *On start* (switch once, stay). It restores the user's value on exit,
+  before the final stop so the GUI rate comes back. The original value is saved to
+  `addon_data/…/saved_adjustrefreshrate` so a crash can't leave it changed.
+  Setting `videoscreen.screenmode` directly over JSON-RPC was tried and rejected:
+  it pops a "Keep this resolution?" dialog and reverts.
 
 ### Alternatives considered
 
@@ -92,20 +123,20 @@ Optional: `sudo apt install dvgrab` for testing outside Kodi.
 - **Python**: Kodi 21 API (`xbmc.python` 3.0.1)
 - **Files**:
   - `addon.xml`: metadata
-  - `default.py`: entry point (preflight → spawn ffmpeg → play → supervise → cleanup)
-  - `resources/settings.xml`: settings
-  - `resources/language/resource.language.en_gb/strings.po`
-  - `resources/icon.png`, `fanart.jpg` (later)
+  - `default.py`: Kodi side. Session supervisor, overlay, refresh-rate lock.
+  - `resources/lib/firewire.py`: AV/C camera discovery, signal-mode query, bus reset
+  - `resources/lib/capture.py`: ffmpeg, UDP feed, recording (`TsStartGate`, `MkvRecorder`)
+  - `resources/settings.xml`, `resources/language/resource.language.en_gb/strings.po`
+  - `resources/icon.png`, `resources/media/*.png` (overlay graphics)
 - **Settings**:
-  - Mode: Auto / HDV (copy) / DV (transcode)
+  - Mode: Auto (ask the camera) / HDV (copy) / DV (transcode)
+  - Recording folder (default `/srv/firewire-live`)
   - UDP port (default 12345)
   - ffmpeg path (default `/usr/bin/ffmpeg`)
   - Camera GUID (blank = first found; for when several cameras are daisy-chained)
-  - Debug: log ffmpeg stderr to the Kodi log
-- **Error handling**: a clear Kodi notification for each case: no camera found,
-  permission denied on `/dev/fw*` (tells you about the udev rule), ffmpeg missing,
-  no data within N seconds (camera not in play/camera mode, or i.LINK output set
-  to DV when HDV was expected).
+- **Error handling**: status text on the black screen (no camera, waiting for signal,
+  ffmpeg error) and notifications for setup problems (FireWire permissions, recording
+  folder). A debug log goes to `/tmp/firewire-live.log`, readable without root.
 
 ## Camera-side gotchas
 
@@ -114,8 +145,10 @@ Optional: `sudo apt install dvgrab` for testing outside Kodi.
   quality.
 - Some models only output over FireWire in **VCR/playback** mode, not live in camera
   mode. Check each camera; playback mode always works.
-- **Tape with gaps or mixed DV/HDV sections**: the stream format changes mid-way,
-  so ffmpeg stops. A later version could auto-restart on format change.
+- **Tape with gaps or mixed DV/HDV sections**: the stream format changes mid-way.
+  Since 0.2.0 the add-on notices and restarts the capture in the new format.
+- **Paused or stopped tape**: the camera sends nothing, and ffmpeg blocks. The add-on
+  retries (with bus resets) about every 10 s until the tape plays again.
 - Only one app can own the camera's isochronous channel at a time.
 
 ## Risks / unknowns
@@ -136,6 +169,13 @@ Optional: `sudo apt install dvgrab` for testing outside Kodi.
    `ffmpeg -f iec61883 -i auto -c copy -f mpegts udp://127.0.0.1:12345` and play the URL
    in Kodi. If that shows a picture, everything else is packaging.
 2. ✅ **M1, MVP add-on** (0.1.x, done 2026-12-01): start/stop, HDV copy mode, notifications.
-3. **M2**: DV transcode and Auto mode, settings, camera GUID selection.
-4. **M3**: auto-restart on stream loss or format change, latency tuning, icon/fanart,
-   GitHub release zip (installed via *Install from zip file*). Icon done in 0.1.1.
+3. ✅ **M2** (0.2.0): DV transcode, Auto mode via AV/C signal-mode query, settings,
+   camera GUID selection.
+4. **M3**: ✅ auto-restart on format change and stall, with a bus reset instead of
+   re-plugging (0.2.0); ✅ icon (0.1.1); ✅ GitHub release zip (0.1.1). Still open:
+   latency tuning.
+5. ✅ **M4, recording** (0.2.0): ● Record toggles lossless recording (HDV `.mkv`,
+   DV `.dv`) with an on-screen red dot and counter. Session-scoped refresh-rate lock.
+
+Ideas for later: don't bus-reset while a tape is simply paused (query the transport
+state over AV/C instead); fanart; lower latency for live monitoring.

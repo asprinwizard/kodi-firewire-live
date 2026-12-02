@@ -15,6 +15,14 @@
           </constraints>
           <control type="spinner" format="string"/>
         </setting>
+        <setting id="rec_folder" type="path" label="30008">
+          <level>0</level>
+          <default>/srv/firewire-live</default>
+          <constraints><writable>true</writable></constraints>
+          <control type="button" format="path">
+            <heading>30008</heading>
+          </control>
+        </setting>
         <setting id="udp_port" type="integer" label="30005">
           <level>2</level>
           <default>12345</default>
