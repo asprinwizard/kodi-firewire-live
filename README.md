@@ -156,8 +156,13 @@ kodi-send --action="PlayMedia(udp://@127.0.0.1:12345)"
 
 ## Development
 
-- `script.firewire.live/default.py`: Kodi side. Supervisor loop, overlay (record
-  indicator, input capture), refresh-rate handling.
+- `script.firewire.live/default.py`: Kodi glue. Settings, overlay (record indicator,
+  input capture), player, refresh-rate handling.
+- `script.firewire.live/resources/lib/supervisor.py`: the session state machine (connect,
+  detect HDV/DV, play, watch, restart, record, bus reset). No Kodi imports; everything
+  is injected.
+- `tests/`: supervisor tests with fakes and a virtual clock, no Kodi or hardware needed:
+  `python3 -m unittest discover -s tests -v`
 - `script.firewire.live/resources/lib/firewire.py`: camera discovery, HDV/DV query (AV/C)
   and bus reset via `libraw1394`/`libavc1394` (ctypes). No Kodi imports: run
   `python3 firewire.py` to see the camera and its mode, or `python3 firewire.py reset`.
