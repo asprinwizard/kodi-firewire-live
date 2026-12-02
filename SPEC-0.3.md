@@ -1,0 +1,289 @@
+# FireWire Live: 0.3 and later
+
+Status: **draft, revised after devil's-advocate review**, 2026-12-02. Builds on
+[SPEC.md](SPEC.md), which describes 0.2.0. The "Review log" at the end records what
+changed and why.
+
+## Requested features
+
+| # | Feature | Short version |
+|---|---|---|
+| F1 | Paused tapes | When the tape is paused or stopped, wait quietly: no capture restarts and no bus resets |
+| F2 | Lower latency | Cut the delay between camera and HDMI out, for **live camera monitoring** |
+| F3 | Clip splitting | One file per recorded scene |
+| F4 | Record waits for play | Recording armed while stopped starts writing only when real footage arrives |
+| F5 | Settings | Toggles for the above, plus output format: native, or deinterlaced 1920×1080 H.264 / H.265 |
+| F6 | More formats | DVCAM and DVCPRO (25 Mb/s). DVCPRO50 / DVCPRO HD: see F6, not feasible on this stack. |
+
+## Findings that shape the design
+
+### A. 0.2.0 doesn't capture raw DV (verified)
+
+0.2.0 records DV with `ffmpeg -f iec61883 … -c copy -f dv`. ffmpeg's DV muxer rebuilds
+each frame's header, subcode, VAUX and AAUX, and re-packs the audio from PCM. Decoding a
+real 0.2.0 recording (`2026-12-01_214829.dv`):
+
+| Pack | Value in file | Meaning |
+|---|---|---|
+| Recording date (0x62) | `62 ff c1 01 70`: 1970-01-01 | ffmpeg default, not the tape's date |
+| Recording time (0x63) | `00:00:08`, `00:00:12`, … | seconds since ffmpeg started |
+| Timecode (0x13) | `00:00:08:17`, … | regenerated |
+
+Video DIF blocks are intact. Audio is re-packed, and with 0.2.0's `-map 0:a:0`, channels
+3–4 of 12-bit 32 kHz (4-channel) tapes are dropped. The tape's timecode, recording
+date/time, REC ST flag and speed flag are lost. For HDV, ffmpeg drops the camera's AUX-A/AUX-V
+streams (PMT types `0xA0`/`0xA1`), which carry the same metadata.
+
+**Consequence:** clip splitting (F3) and honest lossless recording need the bytes as they
+come off the bus. ffmpeg's `iec61883` input can't deliver that.
+
+### B. Transport state (verified in headers): a hint, not the truth
+
+`avc1394_vcr_status()` returns AV/C `TRANSPORT STATE` (`0xD0`): opcode `0xC1` LOAD
+MEDIUM, `0xC2` RECORD, `0xC3` PLAY, `0xC4` WIND. Operands include PLAY forward `0x75`,
+PLAY pause `0x7D`, WIND stop `0x60`. `avc1394_vcr_get_timecode2()` returns the tape
+timecode.
+
+But it doesn't say whether video is flowing:
+- In **camera mode** the tape subunit typically reports RECORD-pause, WIND stop, or
+  LOAD MEDIUM (no tape), **while live video streams**.
+- DV camcorders keep sending (still) frames when the tape is paused, and send trick-play
+  frames during PLAY cue/review (PLAY with operands other than `0x75`). WIND FF/REW
+  usually sends nothing.
+
+dvgrab (the reference Linux capture tool) gates capture on the DV frame's own **speed
+flag** (`IsNormalSpeed()`), not on AV/C state. **Rule: data arrival is the primary signal.
+Transport state only suppresses fault recovery and labels the screen.**
+
+### C. libiec61883 is 25 Mb/s only (verified in source)
+
+`dv_recv_handler` only passes on packets with `len == DIF_BLOCK_SIZE + 8` (488 bytes, one
+480-byte DIF block). The frame buffer computes frames as `(DSF ? 300 : 250) * 480`.
+DVCPRO50 (SMPTE 396M) uses 960-byte payloads, which are silently discarded. dvgrab's DV
+code also knows only 120000/144000-byte frames. See F6.
+
+### D. Kodi's live-stream buffering (verified in source, Kodi Omega)
+
+- `CDVDInputStreamFFmpeg::Open()` sets `m_realtime = true` for any `udp://`/`rtp://`
+  path. There is no `isrealtimestream` property to set; we're already "realtime".
+- For realtime streams, `HandlePlaySpeed()` starts the clock at
+  `audio.starttime − cachetotal − 400 ms` (hard-coded).
+- The live speed adjust only ever **slows** the clock (−5% when the audio buffer level is
+  under 5, back to normal above 10). It never speeds up to catch up. **Any stall or
+  rebuffer adds latency for the rest of the playback.**
+- The demuxer's read timeout is 20 s, then it retries. Playback can survive a pause,
+  but with growing latency.
+
+So the reliable latency fix is to **restart Kodi playback (not the capture) whenever the
+buffer has grown**: after a pause/resume, a stall, or when measured latency drifts. With
+0.2's "On start" refresh lock, a playback restart doesn't blank the display.
+
+### E. Unknowns, to test first
+
+| Id | Question | How |
+|---|---|---|
+| T1 | Transport state per camera, in camera mode and VCR mode (play, pause, stop, FF/REW, cue, no tape) | `firewire.py status` (new) |
+| T2 | Confirm dvgrab's HDV AUX-V layout on our cameras: timecode at bits 298–327, date 338–359, time 369–391, scene_start = `!bit394` (Sony/Canon 1080i; JVC 720p may differ) | dvgrab raw capture → parser |
+| T3 | Where the latency goes: camera→add-on vs add-on→screen | Log wall-clock time at UDP send; burned-in-clock rig for add-on→screen; stopwatch filmed by the camera for end to end |
+| T4 | Hardware encode on the box (VAAPI/QSV), and software x264/x265 speed at 1080p50 | `vainfo`, ffmpeg speed tests on a recorded clip |
+| T5 | DVCAM / DVCPRO25 decks over the VT6315 | dvgrab raw capture + DIF header/VAUX dump |
+| T6 | dvgrab as receiver: does `-noavc -guid …` still make the CMP connection? Does it handle bus resets and mid-tape DV↔HDV changes the way we need? | Run on the box with each camera |
+
+The box was offline while this was written. All of T1–T6 run on the box with the user's
+cameras.
+
+## Architecture change: out-of-process raw receiver (0.4)
+
+The receiver runs as a **separate process**, never inside Kodi:
+- A crash in a C library or a ctypes call must not take down the TV UI.
+- Kodi force-killing the script must not leave a FireWire connection open.
+- HDV via libiec61883 is about 16,600 Python callbacks a second. That would compete
+  for the GIL with Kodi's other Python add-ons.
+
+**Preferred: dvgrab** (Debian package, 3.5), started by the add-on:
+`dvgrab -noavc [-guid G] -format raw -` (DV: raw DIF frames) or `-format hdv -` (HDV: raw TS),
+writing to stdout. dvgrab already handles connection management and bus resets. The add-on
+reads stdout and:
+- **DV**: splits it into frames (fixed size from DSF), parses subcode/VAUX/AAUX per frame
+  (cheap at 25 frames/s), writes raw `.dv`, and pipes frames to an ffmpeg transcode for display.
+- **HDV**: filters TS packets: AUX PIDs parsed for metadata. The live feed to Kodi has the
+  AUX PIDs stripped (Kodi doesn't need them). Recording keeps them, or remuxes to MKV.
+
+**Fallback** (if T6 shows dvgrab can't do what we need): a small system-`python3` helper
+process using libiec61883 via ctypes, writing to stdout in the same format, plus its own
+bus-reset handler that calls `iec61883_cmp_reconnect`.
+
+The capture side keeps the supervisor's "kill → reset bus" safety net. It should rarely fire.
+
+## F1: Paused and stopped tapes (0.3)
+
+Primary signal: **is data arriving**. Transport state only labels the screen and decides
+whether a lack of data is a fault.
+
+| Data arriving? | Transport state | Behaviour |
+|---|---|---|
+| yes | any (including RECORD-pause, LOAD MEDIUM in camera mode) | Normal live view. Never show "No tape"/"Stopped" while there's a picture. |
+| yes, still frames (DV paused) | PLAY pause | Keep showing the still frame, with a small "Paused" label in a corner |
+| no | PLAY pause, WIND (stop/FF/REW), LOAD MEDIUM | Not a fault. Keep the capture alive. Black screen with status ("Stopped", "Winding", "No tape"). No restarts, no bus resets. |
+| no | PLAY forward or RECORD | Fault after 5 s: restart capture, then bus reset as today |
+| no | query fails / not implemented | 0.2.0 behaviour, but with **back-off**: restart at 10 s, 30 s, then every 60 s; bus reset at most once per 5 min |
+
+**On resume** (data starts again after a gap): **restart Kodi playback, not the capture**
+(finding D). Kodi will otherwise carry the extra buffer forever. The capture process
+keeps running throughout.
+
+0.3 ships this on the current ffmpeg backend. Note the limits until 0.4: no DV speed
+flag, so DV "paused" comes only from the transport state.
+
+## F2: Lower latency (0.3, measure first)
+
+Scope: **live camera monitoring**. For tape playback, latency barely matters. The camera's
+own encoder delay (HDV in camera mode) can't be removed by us.
+
+1. **Measure (T3)**: split camera→add-on and add-on→screen. Then decide.
+2. Levers, each kept only if measurement shows a gain:
+
+| Lever | Expectation |
+|---|---|
+| Restart Kodi playback after any stall/resume, and if measured latency drifts more than 0.5 s above its post-start value | **Main lever**: stops latency creeping up (finding D) |
+| ffmpeg mpegts `-muxdelay 0 -muxpreload 0` | Probably about 0 (Kodi doesn't slave to PCR). Test only. |
+| DV transcode: `-fflags nobuffer`, small `-probesize`/`-analyzeduration`, short GOP | Faster start, small steady-state gain |
+| Kodi `advancedsettings.xml` cache | Global. Document only; the add-on must not change it |
+
+3. **Target: decided after T3.** Kodi's 400 ms fixed offset plus the HDV GOP and the
+   deinterlacer put a floor around 0.5 s or more on add-on→screen.
+
+Setting "Low-latency live view" (default **off**): enables the drift-restart and the
+transcode tweaks.
+
+## F3: Clip splitting (0.4, needs the raw receiver)
+
+A new clip starts when, **and only while the tape is at normal play speed** (DV speed flag
+/ HDV equivalent, so FF/REW/cue scanning never cuts files):
+
+1. **REC ST** (DV: AAUX source-control pack `0x51`; recording-start bit clear) or HDV
+   AUX-V **scene_start**. This is what dvgrab's `-autosplit` uses. **Primary.**
+2. Timecode discontinuity (jump > 1 s, or backwards). Secondary.
+3. Recording date/time gap greater than N seconds (setting, default off; dvgrab's
+   `-autosplit=N`). Third.
+4. Format change HDV↔DV (already a new file since 0.2.0).
+
+- **Reference parsers**: dvgrab's `dvframe.cc` (DV packs, REC ST, speed) and
+  `iec13818-1.cc` (Sony/Canon HDV AUX-V fixed bit offsets). T2 confirms the offsets per
+  camera. JVC 720p is unknown.
+- **File naming**: the clip's recording date/time when present
+  (`2007-06-14_101503.dv`), else the system time. `_2`, `_3` on collisions.
+- **Metadata in the file**: raw `.dv` keeps everything. For HDV `.mkv`, write the
+  recording date/time and start timecode as Matroska tags, so they aren't only in the
+  filename. Optional `.srt` sidecar with the recording date/time (like dvgrab `-srt`).
+- **On screen**: the counter resets per clip (setting: per clip / whole session).
+
+## F4: Recording waits for play (0.3 basic, 0.4 exact)
+
+- Pressing ● while there's no footage **arms** recording: a hollow red ring, counter
+  `--:--:--`.
+- **0.3**: writing starts on the first data after arming (HDV: first GOP start), unless the
+  transport state says paused or winding. Data, not a 1 s transport poll, triggers it,
+  so the start of a scene isn't lost.
+- **0.4**: writing starts on the first normal-speed frame, and a **pre-roll** ring buffer
+  (2 s) is prepended, so a scene's first frames are kept even if the decision lags.
+- Pause/stop while recording: setting "On pause": **close the file** (default) or
+  **continue the same file**. With splitting on, a resume that's really a new scene
+  (REC ST) always makes a new file anyway.
+
+## F5: Settings and output formats (settings 0.3; encoding 0.5)
+
+| Category | Setting | Default |
+|---|---|---|
+| Live view | Stream mode (Auto/HDV/DV) | Auto |
+| Live view | Low-latency mode (F2) | off |
+| Recording | Folder | `/srv/firewire-live` |
+| Recording | Wait for footage (F4) | on |
+| Recording | On pause: close file / continue | close |
+| Recording | Split into clips (F3) | on (0.4+) |
+| Recording | Also split on recording-time gap of N s | off (0.4+) |
+| Recording | Counter: per clip / session | per clip |
+| Recording | HDV container: MKV / raw M2T | MKV |
+| Recording | Write .srt with recording date | off |
+| Output (0.5) | Convert to: none / H.264 / H.265 | none |
+| Output (0.5) | Delete the native file after a verified conversion | **off** |
+| Output (0.5) | Resolution: 1920×1080 / source | 1920×1080 |
+| Output (0.5) | Quality (CRF) | 20 (H.264), 22 (H.265) |
+| Advanced | ffmpeg path, UDP port, camera GUID, debug log | as now |
+
+**Encoding: after the clip, in a service, never during live view.**
+- The native recording is always written first.
+- Conversion runs in an **`xbmc.service` extension** (a second extension point in the same
+  add-on). The script ends when the user exits, so it can't host a queue. The service runs
+  queued jobs one at a time, `nice -n 19`, and **pauses while a FireWire Live session is
+  active**. Software x264/x265 at 1080p would compete with Kodi's decode and deinterlace for
+  CPU, memory bandwidth and thermals. Queue persisted in `addon_data`.
+- Pipeline: `bwdif=mode=send_field` with the parity set explicitly (HDV top field first, PAL
+  DV bottom field first; don't trust the input tags) → 1080i50 → 1080p50, 576i → 50p → scale to
+  1920×1080 (HDV 1440×1080 → square pixels; 4:3 DV pillarboxed; 16:9 DV from the VAUX aspect
+  flag) → `libx264`/`libx265`, or `h264_vaapi`/`hevc_vaapi` if T4 shows they work →
+  `.mp4` with AAC. 4-channel DV audio: keep channels 1–2 by default; setting to mix or keep all.
+- Deleting the native file: only if the setting is on, after `ffprobe` confirms the output's
+  duration matches the source within 1 frame.
+- Notification when each conversion finishes, but **not** while a live session is running.
+
+## F6: More tape formats (DVCAM/DVCPRO25 in 0.4)
+
+| Format | Bitrate | Expectation on this stack |
+|---|---|---|
+| DVCAM | 25 Mb/s | Same bitstream and APT as DV (locked audio is at most hinted by the AAUX LF bit). Works as DV. Label "DV/DVCAM"; don't claim to tell them apart. |
+| DVCPRO (25) | 25 Mb/s | DV-family frame, 4:1:1. Identified by **STYPE in the VAUX source pack (0x60)**. ffmpeg decodes it. Expected to work with dvgrab raw and the DV path; T5 confirms. |
+| DVCPRO50 | 50 Mb/s | **Not receivable**: libiec61883 drops its 960-byte packets (finding C), and dvgrab's DV code is 25 Mb/s only. It would need our own `raw1394_iso_recv` receiver (CIP parsing at about 8,000 packets/s). |
+| DVCPRO HD | 100 Mb/s | Same as DVCPRO50, plus thin evidence of any Linux capture. |
+
+**DVCPRO50/HD are removed from the roadmap.** If a deck turns up, a one-off probe (dump raw
+iso packets with a small libraw1394 tool) would show what it sends. Only then would a
+custom receiver be worth scoping. S400 bandwidth would be fine (400 Mb/s raw, about 80%
+isochronous). VT6315 isochronous reliability at 50–100 Mb/s would be the next risk, with a
+TI/LSI card as the fix.
+
+## Phasing
+
+| Version | Contents | Depends on |
+|---|---|---|
+| **0.3** | Supervisor refactor and tests (below). F1 data-first waiting with back-off. Kodi-playback restart on resume. F4 armed recording (data-triggered). F2 measurement plus winning levers. Settings restructure. | T1, T3 |
+| **0.4** | dvgrab receiver (or helper-process fallback). True raw `.dv`. F3 clip splitting (DV, then HDV). Pre-roll. MKV tags. DVCAM/DVCPRO25 labelling. | T2, T5, T6 |
+| **0.5** | `xbmc.service` conversion queue, H.264/H.265 1080p | T4 |
+
+## Testing
+
+- **Supervisor first (0.3)**: move the state machine out of `default.py` into
+  `resources/lib/supervisor.py`, with no Kodi imports. Test it against a fake `Bus` and
+  `Capture` that replay timelines (transport state + data on/off + format changes).
+  Covers F1/F4 without hardware.
+- Keep the no-Kodi test hooks (`firewire.py`, `capture.py __main__`). Add `firewire.py
+  status` and `clips.py` (offline split of a raw `.dv`/`.m2t`).
+- **Golden files**: 0.2.0 can't produce raw captures. At T2/T5, capture short raw DV and
+  HDV clips **with dvgrab on the box**, with at least two scenes each, plus pause and FF
+  segments. Keep them out of git, with checksums in `tests/README.md`.
+- Every release: HDV + DV live view, pause/resume (latency doesn't grow), record across a
+  scene change and a format change, camera mode, exit restores the refresh setting.
+
+## Not in scope
+
+- Controlling the camera from the Kodi remote (play/stop/rewind over AV/C). Possible
+  later; it would enable "capture whole tape".
+- Syncing recordings off the box.
+- DVCPRO50/HD (see F6).
+
+## Review log
+
+Devil's-advocate review (separate agent, primary sources) on the first draft. Changes made:
+
+| Finding | Change |
+|---|---|
+| libiec61883 drops non-488-byte DV packets: DVCPRO50/HD can't be received (independently re-verified in `src/dv.c`) | F6: removed from the roadmap; probe only |
+| Transport state isn't "data flowing" (camera mode, DV still frames while paused) | F1/F4: data-first; transport only labels and suppresses recovery |
+| dvgrab autosplit uses REC ST / HDV scene_start, not rec-time gaps | F3: rule order changed; normal-speed gate |
+| HDV AUX-V uses fixed bit offsets, not DV-style packs | F3/T2: dvgrab layout as the reference |
+| In-process ctypes receiver risks Kodi crashes, GIL load, unmanaged CMP after a kill | Architecture: out-of-process; dvgrab preferred, ctypes helper fallback |
+| Kodi already treats `udp://` as realtime and never catches up after a stall (independently re-verified in Kodi Omega source) | F2: dropped the ListItem lever; restart playback after stall/resume as the main lever |
+| Camera encoder delay not counted | F2: scope is camera monitoring; split measurement |
+| Script add-on can't host a background queue | F5: `xbmc.service` extension, paused during live view |
+| Smaller points: audio re-packed / ch 3–4 lost; DVCAM not detectable; DVCPRO via VAUX STYPE; bwdif parity; settings overlap; WIND vs PLAY-cue; start-of-scene lost with 1 s polling | Folded into A, F4, F5, F6 |
+| Missing: testable supervisor, source of golden files, strip AUX for Kodi, dvgrab `-noavc` CMP check, rec date in MKV | Added to Testing, architecture, T6, F3 |
