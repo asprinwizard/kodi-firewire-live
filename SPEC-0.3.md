@@ -89,8 +89,26 @@ buffer has grown**: after a pause/resume, a stall, or when measured latency drif
 | T5 | DVCAM / DVCPRO25 decks over the VT6315 | dvgrab raw capture + DIF header/VAUX dump |
 | T6 | dvgrab as receiver: does `-noavc -guid …` still make the CMP connection? Does it handle bus resets and mid-tape DV↔HDV changes the way we need? | Run on the box with each camera |
 
-The box was offline while this was written. All of T1–T6 run on the box with the user's
-cameras.
+T1–T3, T5 and T6 need the user's cameras.
+
+**T4 results (2026-12-02, media08):** Intel Core i3-8100T (4 cores), 7 GB RAM, Intel UHD
+Graphics 630 (Coffee Lake). Software encoding of a real HDV clip, bwdif → 1080p50, scaled to
+1920×1080, all cores:
+
+| Encoder | Speed | 1 h of tape takes |
+|---|---|---|
+| libx264 veryfast, CRF 20 | 0.92× realtime | ~1 h 5 min |
+| libx264 medium, CRF 20 | 0.29× | ~3.5 h |
+| libx265 veryfast, CRF 22 | 0.29× | ~3.5 h |
+| libx265 medium, CRF 22 | 0.14× | ~7 h |
+| `h264_vaapi` / `hevc_vaapi` | fails: "No VA display found" | no Intel VA driver installed (`/usr/lib/x86_64-linux-gnu/dri/` has no `iHD`/`i965`) |
+
+This confirms F5's design: conversion is a background queue, never real time, and never
+during live view (x264 veryfast alone uses the whole CPU). UHD 630 supports H.264/HEVC 8-bit
+hardware encode. Enabling it needs `intel-media-va-driver-non-free` (Debian non-free)
+installed by the user, plus the Kodi user's access to `/dev/dri/renderD128` (group
+`render`). This is a follow-up test (T4b) before 0.5. It would also let Kodi use hardware
+decoding, which it can't today.
 
 ## Architecture change: out-of-process raw receiver (0.4)
 
