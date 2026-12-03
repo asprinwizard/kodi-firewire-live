@@ -6,7 +6,8 @@ refresh-rate lock, logging. The session logic lives in resources/lib/supervisor.
 
 The overlay sits above the video. It keeps the screen clean (Kodi's OSD can't
 open underneath it) and handles the remote:
-  Record          start/stop recording (red dot + counter, top right)
+  Record          start/stop recording (red dot + counter, top right; a hollow
+                  ring while armed, waiting for the tape to play)
   Stop / Back     quit
 """
 import json
@@ -110,10 +111,12 @@ class Overlay(xbmcgui.WindowDialog):
                                         textColor="FF808080", alignment=0x00000002)
         self.pill = xbmcgui.ControlImage(1094, 30, 160, 44, os.path.join(MEDIA, "pill.png"))
         self.dot = xbmcgui.ControlImage(1108, 40, 24, 24, os.path.join(MEDIA, "rec.png"))
+        self.ring = xbmcgui.ControlImage(1108, 40, 24, 24, os.path.join(MEDIA, "ring.png"))
         self.timer = xbmcgui.ControlLabel(1140, 34, 108, 36, "00:00:00", font="font13",
                                           textColor="FFFFFFFF")
-        self.addControls([self.bg, self.msg, self.pill, self.dot, self.timer])
-        self.set_recording(None)
+        self.addControls([self.bg, self.msg, self.pill, self.dot, self.ring, self.timer])
+        self.state = "?"
+        self.set_recording(None, None)
 
     def onAction(self, action):
         if self.handler:
@@ -121,18 +124,31 @@ class Overlay(xbmcgui.WindowDialog):
 
     def set_status(self, text):
         """text=None: picture is showing, hide the black screen."""
+        if text == getattr(self, "status", "?"):
+            return
+        self.status = text
         self.bg.setVisible(text is not None)
         self.msg.setVisible(text is not None)
         self.msg.setLabel(text or "")
 
-    def set_recording(self, elapsed):
-        """elapsed=None hides the indicator; otherwise seconds recorded."""
-        on = elapsed is not None
-        for c in (self.pill, self.dot, self.timer):
-            c.setVisible(on)
-        if on:
-            e = int(elapsed)
-            self.timer.setLabel(f"{e // 3600:02d}:{e % 3600 // 60:02d}:{e % 60:02d}")
+    def set_recording(self, state, elapsed):
+        """state None: hidden; "rec": red dot (writing); "armed": hollow ring
+        (waiting for footage). elapsed: seconds for the counter, or None for
+        --:--:--. Called every tick, so only touch controls on a change."""
+        if state != self.state:
+            self.state = state
+            self.pill.setVisible(state is not None)
+            self.timer.setVisible(state is not None)
+            self.dot.setVisible(state == "rec")
+            self.ring.setVisible(state == "armed")
+        if state is not None:
+            if elapsed is None:
+                text = "--:--:--"
+            else:
+                e = int(elapsed)
+                text = f"{e // 3600:02d}:{e % 3600 // 60:02d}:{e % 60:02d}"
+            if text != self.timer.getLabel():
+                self.timer.setLabel(text)
 
 
 class Player(xbmc.Player):
@@ -182,6 +198,7 @@ def main():
         os.chmod(LOG_FILE, 0o644)
     except OSError:
         pass
+    log(f"FireWire Live {ADDON.getAddonInfo('version')}")
 
     cfg = Config(
         port=ADDON.getSettingInt("udp_port") or 12345,
@@ -189,6 +206,9 @@ def main():
         guid=ADDON.getSettingString("camera_guid").strip().lower().removeprefix("0x"),
         rec_folder=ADDON.getSettingString("rec_folder") or "/srv/firewire-live",
         log_file=LOG_FILE,
+        wait_for_footage=ADDON.getSettingBool("wait_for_footage"),
+        close_on_pause=ADDON.getSettingInt("on_pause") == 0,
+        counter_per_clip=ADDON.getSettingInt("counter") == 0,
     )
     monitor = xbmc.Monitor()
     try:

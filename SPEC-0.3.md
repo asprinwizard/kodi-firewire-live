@@ -133,6 +133,41 @@ bus-reset handler that calls `iec61883_cmp_reconnect`.
 
 The capture side keeps the supervisor's "kill → reset bus" safety net. It should rarely fire.
 
+**T1 results (2026-12-03, Sony HDV camcorder, 1080i tape, add-on 0.2.2 running):**
+`firewire.py status` once a second, with the add-on's log for whether data arrived.
+Response code `0xB` (IN TRANSITION) shows for 1–3 s after every change, then `0xC`
+(STABLE). Timecode reads correctly throughout, including while winding.
+
+| User action | Transport state (opcode operand) | Data from camera? | Add-on 0.2.2 did |
+|---|---|---|---|
+| Play | PLAY forward (`C3 75`) | yes | picture |
+| Pause | PLAY pause (`C3 7D`) | **no** (HDV sends nothing while paused, unlike DV) | stall at 5 s, kill, bus reset |
+| Play after pause | PLAY forward | yes | picture back **5 s** after play pressed |
+| Stop | WIND stop (`C4 60`) | no; ffmpeg exits by itself ("No more input data available") | retry + bus reset every ~14 s |
+| FF from stop | WIND fast-forward (`C4 75`) | no | retries/resets |
+| Rewind from stop | WIND rewind (`C4 65`) | no | retries/resets |
+| Cue (FF while playing) | PLAY `C3 3E` (fast forward play) | **no** | stall, restart |
+| Review (REW while playing) | PLAY `C3 4E` (fast reverse play) | **no** | stall, restart |
+| Eject | LOAD MEDIUM stop (`C1 60`), timecode `None` | no | retries/resets |
+| Camera mode, no tape | WIND stop, timecode `None` | no (this Sony needs a tape for live output) | retries/resets |
+| Camera mode, tape, record-standby | RECORD pause (`C2 7D`) | **yes** (live) | picture |
+
+Conclusions:
+- On this camera the transport state predicts data exactly: data flows only in PLAY
+  forward and RECORD pause. Finding B's warning still stands for other cameras (DV
+  camcorders send still frames when paused), so the F1 rule stays data-first. But
+  "not playing" states can now safely suppress every restart and bus reset.
+- With no data, ffmpeg's iec61883 input **ignores SIGINT**, so every retry ends in a kill
+  plus bus reset (`ffmpeg did not exit on SIGINT; killing`). F1 must not start a capture
+  while the state is a known non-playing one. It should poll the transport state (it
+  answers instantly) and start the capture when it goes to PLAY forward or RECORD.
+- On stop, ffmpeg exits by itself, so "keep the capture alive through a stop" isn't
+  possible with the ffmpeg backend. Restart on resume is the 0.3 path. Still to check:
+  whether a restart without a bus reset reconnects cleanly when the format hasn't
+  changed (the 0.2 bus reset was added for a format change).
+- Status labels map directly: `C3 7D` "Paused", `C4 60` "Stopped", `C4 75`/`C3 3E`
+  "Fast-forward", `C4 65`/`C3 4E` "Rewind", `C1 xx` with no timecode "No tape".
+
 ## F1: Paused and stopped tapes (0.3)
 
 Primary signal: **is data arriving**. Transport state only labels the screen and decides
@@ -281,6 +316,27 @@ TI/LSI card as the fix.
   segments. Keep them out of git, with checksums in `tests/README.md`.
 - Every release: HDV + DV live view, pause/resume (latency doesn't grow), record across a
   scene change and a format change, camera mode, exit restores the refresh setting.
+
+### 0.3 implementation notes (2026-12-03)
+
+Built on the T1 results:
+- **The capture process stays up while the tape is paused or stopped.** T1 showed an
+  ffmpeg started while the tape was stopped picks up the picture when Play is pressed
+  (12:33:55 → 12:34:04 in the T1 log). So F1's "keep the capture alive" holds after
+  all: the capture is only killed when the camera says it's playing (or can't say) and
+  nothing arrives for 8 s, or the format changes. When ffmpeg exits by itself on a
+  stop, a new one is started at once and waits.
+- Pause → Kodi playback stopped (black + label) → data resumes → playback restarted.
+  That's the F2 main lever for pauses. The drift-restart waits for T3.
+- Faults back off 0/10/30/60 s; after the first, at most one bus reset per 5 min.
+- F4: Record arms when there's no footage; writes while data flows and the transport
+  isn't paused/winding (setting "Wait for footage"); "When the tape pauses" close (new
+  file on resume) or continue. Counter per clip or since Record was pressed.
+- Settings: Live view / Recording / Advanced. Not yet: low-latency mode (after T3),
+  HDV container choice, .srt (0.4).
+- Tests: 29 supervisor tests including T1 timelines, mutation-checked.
+- Recording also gained (0.2.2) `TimestampFixer`: closes PTS/PCR jumps (JVC 720p,
+  dropouts) with one shared offset per jump, so A/V sync is kept.
 
 ## Not in scope
 

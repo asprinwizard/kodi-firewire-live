@@ -16,7 +16,8 @@ _VCR_OUTPUT_SIGNAL_MODE = 0x00007800
 _VCR_TRANSPORT_STATE = 0x0000D000
 _TRANSPORT_OPCODES = {0xC1: "LOAD MEDIUM", 0xC2: "RECORD", 0xC3: "PLAY", 0xC4: "WIND"}
 _TRANSPORT_OPERANDS = {0x75: "forward", 0x7D: "forward pause", 0x6D: "reverse pause",
-                       0x60: "stop", 0x7F: "?"}
+                       0x60: "stop", 0x65: "rewind", 0x3E: "fast forward", 0x4E: "fast reverse",
+                       0x7F: "?"}
 _RESPONSE_STABLE = 0x0C
 _RESPONSE_NOT_IMPLEMENTED = 0x08
 _QUERY_FAILED = 0xFFFFFFFF

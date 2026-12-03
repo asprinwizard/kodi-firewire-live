@@ -82,6 +82,129 @@ class TsStartGate:
         return None
 
 
+PTS_WRAP = 1 << 33          # MPEG timestamps are 33-bit, 90 kHz
+TS_GAP = 27000              # 0.3 s: longer than any frame interval, so a jump
+REJOIN = 10800              # 0.12 s left where a jump is closed
+
+
+def _read_ts(b):
+    return (((b[0] >> 1) & 0x07) << 30) | (b[1] << 22) | ((b[2] >> 1) << 15) | (b[3] << 7) | (b[4] >> 1)
+
+
+def _write_ts(buf, at, value):
+    value %= PTS_WRAP
+    buf[at] = (buf[at] & 0xF0) | ((value >> 29) & 0x0E) | 1
+    buf[at + 1] = (value >> 22) & 0xFF
+    buf[at + 2] = ((value >> 14) & 0xFE) | 1
+    buf[at + 3] = (value >> 7) & 0xFF
+    buf[at + 4] = ((value << 1) & 0xFE) | 1
+
+
+def _shift_pcr(buf, at, ticks):
+    """PCR base is 33 bits at 90 kHz in the first 33 bits of 6 bytes."""
+    b = buf[at:at + 6]
+    base = (b[0] << 25) | (b[1] << 17) | (b[2] << 9) | (b[3] << 1) | (b[4] >> 7)
+    base = (base + ticks) % PTS_WRAP
+    buf[at] = (base >> 25) & 0xFF
+    buf[at + 1] = (base >> 17) & 0xFF
+    buf[at + 2] = (base >> 9) & 0xFF
+    buf[at + 3] = (base >> 1) & 0xFF
+    buf[at + 4] = ((base & 1) << 7) | (b[4] & 0x7F)
+
+
+class TimestampFixer:
+    """Removes jumps in PES timestamps so a recording plays without freezes.
+
+    Tape playback can jump the camera's PTS forward (JVC HDV 720p: 6-8 s at a
+    time) or backward (tape rewound, dropouts). Kept as-is, a player freezes on
+    the last frame for the length of the gap. Every stream sees the same jump,
+    a few packets apart; the first stream to see it sets the correction and
+    the others reuse it, so audio/video sync stays as the camera sent it."""
+
+    def __init__(self):
+        self.last = {}        # pid (or ("pcr", pid)) -> last raw timestamp
+        self.offset = {}      # pid -> correction applied to its timestamps
+        self.delay = {}       # pid -> last normal PTS - DTS (B-frame reorder)
+        self.pending = None   # (correction, pids that have taken it)
+        self.jumps = 0
+
+    def _correct(self, pid, raw):
+        last = self.last.get(pid)
+        self.last[pid] = raw
+        if last is None:
+            if self.pending and pid not in self.pending[1]:
+                self.offset[pid] = self.offset.get(pid, 0) + self.pending[0]
+                self.pending[1].add(pid)
+            return
+        d = (raw - last + PTS_WRAP // 2) % PTS_WRAP - PTS_WRAP // 2
+        if 0 < d <= TS_GAP:
+            return
+        # Close the gap but leave REJOIN: the frame before the jump may be
+        # displayed after its decode time (B-frame reordering), so landing one
+        # frame later could give two frames the same display time.
+        change = REJOIN - d
+        p = self.pending
+        if p and pid not in p[1] and abs(change - p[0]) <= 90000:
+            change = p[0]
+            p[1].add(pid)
+        else:
+            self.pending = (change, {pid})
+            self.jumps += 1
+        self.offset[pid] = self.offset.get(pid, 0) + change
+
+    def process(self, data):
+        """data: whole TS packets. Returns them with PTS/DTS rewritten."""
+        buf = None
+        for off in range(0, len(data) - TS_PACKET + 1, TS_PACKET):
+            if data[off] != 0x47:
+                continue
+            afc = (data[off + 3] >> 4) & 0x3
+            pid = ((data[off + 1] & 0x1F) << 8) | data[off + 2]
+            if afc & 0x2 and data[off + 4] >= 7 and data[off + 5] & 0x10:   # PCR present
+                key = ("pcr", pid)
+                b = data[off + 6:off + 11]
+                self._correct(key, (b[0] << 25) | (b[1] << 17) | (b[2] << 9) | (b[3] << 1) | (b[4] >> 7))
+                o = self.offset.get(key, 0)
+                if o:
+                    if buf is None:
+                        buf = bytearray(data)
+                    _shift_pcr(buf, off + 6, o)
+            if not afc & 0x1 or not data[off + 1] & 0x40:
+                continue
+            p = off + 4 + (1 + data[off + 4] if afc & 0x2 else 0)
+            if p + 14 > off + TS_PACKET or data[p:p + 3] != b"\x00\x00\x01":
+                continue
+            sid = data[p + 3]
+            if not (0xC0 <= sid <= 0xEF):          # audio/video PES only
+                continue
+            flags = data[p + 7] >> 6
+            if not flags & 0x2:
+                continue
+            has_dts = flags == 0x3 and p + 19 <= off + TS_PACKET
+            pts = _read_ts(data[p + 9:p + 14])
+            dts = _read_ts(data[p + 14:p + 19]) if has_dts else pts
+            if has_dts:
+                # The frame just before a jump can carry a display time already on
+                # the new timeline; display can't be more than a few frames after
+                # decode, so reuse this stream's usual reorder delay.
+                delay = (pts - dts) % PTS_WRAP
+                if delay > TS_GAP:
+                    pts = dts + self.delay.get(pid, 0)
+                    fixed_pts = True
+                else:
+                    self.delay[pid] = delay
+                    fixed_pts = False
+            self._correct(pid, dts)
+            o = self.offset.get(pid, 0)
+            if o or (has_dts and fixed_pts):
+                if buf is None:
+                    buf = bytearray(data)
+                _write_ts(buf, p + 9, pts + o)
+                if has_dts:
+                    _write_ts(buf, p + 14, dts + o)
+        return bytes(buf) if buf is not None else data
+
+
 class MkvRecorder:
     """File-like sink: MPEG-TS in, .mkv out via a stream-copy ffmpeg. Writes go
     through a queue so a slow disk or ffmpeg can never stall the live feed."""
@@ -92,6 +215,7 @@ class MkvRecorder:
             [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
              "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy", "-f", "matroska", path],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.fixer = TimestampFixer()
         self._q = queue.Queue()
         self._writer = threading.Thread(target=self._run, daemon=True)
         self._writer.start()
@@ -104,7 +228,7 @@ class MkvRecorder:
             if self.failed:
                 continue
             try:
-                self.proc.stdin.write(data)
+                self.proc.stdin.write(self.fixer.process(data))
             except OSError as e:
                 self.failed = f"mkv writer: {e}"
         try:
@@ -128,8 +252,16 @@ class MkvRecorder:
             self.proc.kill()
             self.log("mkv writer did not finish; killed")
             return
+        if self.fixer.jumps:
+            self.log(f"recording: closed {self.fixer.jumps} timestamp jump(s)")
         if self.proc.returncode:
             self.log(f"mkv writer exited {self.proc.returncode}: {err.decode(errors='replace').strip()}")
+        try:
+            if os.path.getsize(self.path) == 0:
+                os.remove(self.path)
+                self.log(f"removed empty recording {self.path}")
+        except OSError:
+            pass
 
 
 class Capture:

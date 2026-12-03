@@ -66,7 +66,9 @@ yourself with `./build.sh`, which needs only `python3` and writes to `dist/`. Th
   kodi-send --action="UpdateLocalAddons"
   ```
   The add-on then appears under *Add-ons → My add-ons → Program add-ons*. It may need
-  enabling there the first time.
+  enabling there the first time. When updating this way, restart Kodi afterwards: Kodi
+  caches an add-on's text, so new code runs but settings labels can show blank until
+  a restart.
 
 ## Use
 
@@ -82,12 +84,18 @@ yourself with `./build.sh`, which needs only `python3` and writes to `dist/`. Th
 
 | Remote button | Action |
 |---|---|
-| ● Record | Start/stop recording. A red dot and `HH:MM:SS` counter appear top right. |
+| ● Record | Start/stop recording. A red dot and `HH:MM:SS` counter appear top right. Pressed while the tape is stopped or paused, it **arms** recording: a hollow ring and `--:--:--` until the tape plays. |
 | Stop or Back | Exit (also stops any recording) |
 | anything else | Ignored, so no menus or OSD can appear on the output |
 
+The add-on asks the camera what the tape is doing. When the tape is paused, stopped,
+winding or ejected, the screen goes black with *Tape paused*, *Tape stopped*,
+*Fast-forward*, *Rewind* or *No tape*. When the tape plays again, the picture comes
+back within about a second. Kodi's playback is restarted then, so the delay doesn't
+build up over a session.
+
 If the tape changes between HDV and DV, the add-on restarts the stream automatically.
-A recording carries on into a new file, and the counter keeps running.
+A recording carries on into a new file.
 
 ### Display refresh rate
 
@@ -100,6 +108,11 @@ exit. It's also restored on the next run if Kodi crashed mid-session.
 ### Recordings
 
 Files are named by date and time, e.g. `2026-12-01_214146.mkv`, in `/srv/firewire-live`.
+
+Recording only writes while there's footage: the tape playing, or the camera live in
+camera mode. Pausing the tape closes the file, and playing again starts a new one (see
+*When the tape pauses* below). Timestamp jumps on the tape, which JVC HDV cameras
+produce, are closed up as the file is written, so playback doesn't freeze.
 
 | Source | File | Contents |
 |---|---|---|
@@ -122,13 +135,18 @@ ffmpeg -i 2026-12-01_214146.mkv -map 0 -c copy -f mpegts 2026-12-01_214146.m2t
 
 ## Settings
 
-| Setting | Default | Notes |
-|---|---|---|
-| Stream mode | Auto (ask the camera) | Auto asks the camera what it's sending, and keeps checking every second. You can also force HDV (copy) or DV (transcode to MPEG-2 for display). |
-| Recording folder | `/srv/firewire-live` | Must be writable by the Kodi user |
-| Loopback UDP port | 12345 | Local port between ffmpeg and Kodi |
-| ffmpeg path | `/usr/bin/ffmpeg` | |
-| Camera GUID | blank | Blank uses the first camera found. Set it if several are daisy-chained. |
+| Category | Setting | Default | Notes |
+|---|---|---|---|
+| Live view | Stream mode | Auto (ask the camera) | Auto asks the camera what it's sending, and keeps checking every second. You can also force HDV (copy) or DV (transcode to MPEG-2 for display). |
+| Recording | Recording folder | `/srv/firewire-live` | Must be writable by the Kodi user |
+| Recording | Wait for footage | on | Record only while the tape plays or the camera is live. Off: also record the still frames some DV cameras send while paused. |
+| Recording | When the tape pauses | Close the file | Or *Continue the same file* |
+| Recording | Counter shows | Time in this clip | Or *Time since Record was pressed* |
+| Advanced | Loopback UDP port | 12345 | Local port between ffmpeg and Kodi |
+| Advanced | ffmpeg path | `/usr/bin/ffmpeg` | |
+| Advanced | Camera GUID | blank | Blank uses the first camera found. Set it if several are daisy-chained. |
+
+The Advanced settings show when Kodi's settings level is *Advanced* or *Expert*.
 
 ## Troubleshooting
 
@@ -138,7 +156,8 @@ log (`~kodi/.kodi/temp/kodi.log`) has the same lines.
 | On screen | Fix |
 |---|---|
 | Connect a FireWire camera | No camera found on the bus. Check the cable and camera power, and put it in play mode. |
-| Waiting for HDV/DV signal… | The camera is connected but not sending, e.g. the tape is stopped or paused. While it waits, the add-on retries and resets the FireWire bus every ~10 s. |
+| Tape paused / Tape stopped / No tape | Normal: press play on the camera. |
+| Waiting for HDV/DV signal… | The camera says it's playing (or can't say) but nothing arrives. After 8 s the add-on restarts the capture and resets the FireWire bus. Retries then slow down to once a minute, with at most one bus reset every 5 minutes. |
 | ffmpeg error: … | See the log. *Permission denied* means the udev rule (install step 1) is missing. |
 | Notification: cannot open FireWire port | Same: install the udev rule and check the Kodi user is in `video`. |
 | Notification: Cannot record to … | Create the recordings folder (install step 2), or fix its permissions. |

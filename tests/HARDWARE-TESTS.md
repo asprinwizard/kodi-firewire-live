@@ -33,6 +33,8 @@ Same as the 0.2.0 tests. Report anything that differs from before.
 | 1.4 | DV tape, start FireWire Live | DV picture (4:3 or 16:9) |
 | 1.5 | Tape that switches DV↔HDV, recording on | Brief "Reconnecting…", picture comes back in the new format, counter keeps running, no cable re-plug needed |
 | 1.6 | Play back the new recordings in Kodi (Videos → FireWire recordings) | HDV `.mkv` plays with no blank part-way in |
+| 1.7 | JVC 720p HDV tape (if available): live, then record ~20 s, then play back | Detected as HDV (log shows `playing hdv`); picture, display goes to the tape's rate (50 Hz for 720p25/50); `.mkv` plays back |
+| 1.8 | GY-HD110 mixed-frame-rate tape, recording on: play through a rate change; when the camera stops, change its frame-rate setting and press play | "Waiting for HDV signal…" while stopped (bus resets every ~10 s: note if the camera reacts), then picture at the new rate (one display blank if the Hz changes, e.g. 25p→24p/30p), recording continues into a new file |
 
 Claude then checks `/tmp/firewire-live.log`, the new files in `/srv/firewire-live`, and
 that your refresh setting is back to **Always**. If everything passes, Claude pushes the
@@ -113,6 +115,25 @@ ssh -t -J pi@server.aspdendev.com:1979 media08@media08 'sudo apt install -y inte
 
 That needs the `non-free` component enabled in apt sources. Claude checks first and tells
 you if it isn't. Kodi needs a restart afterwards for the group change to apply.
+
+## 6. 0.3 checks (pause handling, armed recording, settings)
+
+Install 0.3.0, then **restart Kodi** (it caches add-on text, see README).
+
+| # | You do | Expected |
+|---|---|---|
+| 6.1 | Open the add-on settings | Three categories: Live view, Recording, Advanced (Advanced needs Kodi's settings level at Advanced/Expert). All labels show. |
+| 6.2 | HDV tape playing, start FireWire Live, then **Pause** for ~20 s, then **Play** | "Tape paused" on black within ~1–2 s; picture back within ~1–2 s of Play; log has no `resetting FireWire bus` |
+| 6.3 | **Stop**, wait 30 s, **Play** | "Tape stopped"; no bus resets; picture back on Play |
+| 6.4 | FF, Rewind, cue/review while playing, Eject | "Fast-forward" / "Rewind" / "No tape"; no resets |
+| 6.5 | Tape stopped: press **● Record** | Hollow ring + `--:--:--`; no file yet |
+| 6.6 | Press **Play** | Red dot, counter from 00:00:00; a file appears |
+| 6.7 | Pause ~10 s, Play | Ring while paused (file closed), then a **second** file and the counter restarts |
+| 6.8 | Settings: "When the tape pauses" → Continue the same file; repeat 6.7 | One file across the pause, and it plays back without a freeze |
+| 6.9 | Camera mode with a tape in standby | Live picture (camera reports RECORD pause) |
+| 6.10 | Exit | Back to Kodi, refresh setting restored |
+
+Claude checks `/tmp/firewire-live.log` (`camera: …` lines, no resets) and the files.
 
 ## After the session
 

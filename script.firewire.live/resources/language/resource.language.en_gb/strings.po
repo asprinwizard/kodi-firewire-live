@@ -38,3 +38,55 @@ msgstr ""
 msgctxt "#30008"
 msgid "Recording folder"
 msgstr ""
+
+msgctxt "#30010"
+msgid "Live view"
+msgstr ""
+
+msgctxt "#30011"
+msgid "Recording"
+msgstr ""
+
+msgctxt "#30012"
+msgid "Advanced"
+msgstr ""
+
+msgctxt "#30013"
+msgid "Wait for footage"
+msgstr ""
+
+msgctxt "#30014"
+msgid "When the tape pauses"
+msgstr ""
+
+msgctxt "#30015"
+msgid "Close the file"
+msgstr ""
+
+msgctxt "#30016"
+msgid "Continue the same file"
+msgstr ""
+
+msgctxt "#30017"
+msgid "Counter shows"
+msgstr ""
+
+msgctxt "#30018"
+msgid "Time in this clip"
+msgstr ""
+
+msgctxt "#30019"
+msgid "Time since Record was pressed"
+msgstr ""
+
+msgctxt "#30020"
+msgid "Auto asks the camera whether it is sending HDV or DV, and follows tapes that switch between them."
+msgstr ""
+
+msgctxt "#30021"
+msgid "Record only while the tape plays (or the camera is live). Pressing Record before then arms it: a hollow ring until footage arrives."
+msgstr ""
+
+msgctxt "#30022"
+msgid "Close the file and start a new one when the tape plays again, or keep writing to the same file."
+msgstr ""
