@@ -51,7 +51,9 @@ class TestDvgrabCapture(unittest.TestCase):
         out = os.path.join(self.tmp.name, "rec")
         # The receiver waits for the recorder to be armed before sending.
         cmd = ["sh", "-c", f"sleep 0.3; cat {src}"]
-        cap = capture.DvgrabCapture(FFMPEG, mode, 12398, log=self.logs.append, receiver_cmd=cmd)
+        self.closed = []
+        cap = capture.DvgrabCapture(FFMPEG, mode, 12398, log=self.logs.append, receiver_cmd=cmd,
+                                    on_closed=self.closed.append)
         cap.start_recording(out)
         self.assertTrue(wait_for(lambda: not cap.alive()), "receiver finished")
         clean = cap.stop()
@@ -76,6 +78,7 @@ class TestDvgrabCapture(unittest.TestCase):
         self.assertIn("DATE_RECORDED=2007-06-14 11:00:00", args)
         self.assertIn("TIMECODE=00:00:02:00", args)
         self.assertEqual(args[args.index("-map") + 1], "0:v")
+        self.assertEqual(sorted(os.path.basename(p) for p in self.closed), mkvs, "hook per file")
 
     def test_dv_split_and_transcoder_fed(self):
         rd1 = datetime.datetime(2003, 5, 1, 9, 0, 0)
@@ -87,6 +90,7 @@ class TestDvgrabCapture(unittest.TestCase):
         self.assertEqual(files, ["2003-05-01_090000.dv", "2003-05-02_143000.dv"])
         sizes = [os.path.getsize(os.path.join(out, f)) for f in files]
         self.assertEqual(sizes, [3 * 144000, 2 * 144000])
+        self.assertEqual([os.path.basename(p) for p in self.closed], files, "hook per file")
         self.assertIsNotNone(cap.last_data)
 
     def test_receiver_error_is_logged(self):

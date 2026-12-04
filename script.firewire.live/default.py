@@ -27,6 +27,7 @@ MEDIA = os.path.join(ADDON_PATH, "resources", "media")
 sys.path.insert(0, os.path.join(ADDON_PATH, "resources", "lib"))
 
 from capture import Receivers  # noqa: E402
+import convert  # noqa: E402
 from firewire import Bus, FireWireError  # noqa: E402
 from supervisor import Config, Supervisor  # noqa: E402
 
@@ -35,6 +36,8 @@ PROFILE = xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
 SAVED_REFRESH = os.path.join(PROFILE, "saved_adjustrefreshrate")
 REFRESH_SETTING = "videoplayer.adjustrefreshrate"
 REFRESH_ON_START = 3   # "On start": switch when video starts, don't switch back on stop
+QUEUE_DIR = os.path.join(PROFILE, "queue")   # conversion jobs, run by service.py
+ACTIVE_PROPERTY = "firewire_live.active"     # on the home window while a session runs
 
 
 def log(msg, error=False):
@@ -49,6 +52,27 @@ def log(msg, error=False):
 def notify(msg, error=True):
     icon = xbmcgui.NOTIFICATION_ERROR if error else xbmcgui.NOTIFICATION_INFO
     xbmcgui.Dialog().notification(NAME, msg, icon, 5000)
+
+
+def conversion_settings():
+    """convert.Settings from the add-on settings, or None if conversion is off."""
+    codec = ADDON.getSettingInt("convert")
+    if codec == 0:
+        return None
+    return convert.Settings(
+        codec=("h264", "h265")[codec - 1],
+        resolution=("1080", "source")[ADDON.getSettingInt("conv_resolution")],
+        quality=("high", "standard", "small")[ADDON.getSettingInt("conv_quality")],
+        speed=("fast", "balanced", "small")[ADDON.getSettingInt("conv_speed")],
+        delete_source=ADDON.getSettingBool("conv_delete"),
+    )
+
+
+def queue_conversion(path):
+    settings = conversion_settings()
+    if settings:
+        convert.enqueue(QUEUE_DIR, path, settings)
+        log(f"queued for {settings.codec}: {path}")
 
 
 def jsonrpc(method, params):
@@ -227,6 +251,7 @@ def main():
         ffmpeg, cfg.port, cfg.guid, log,
         setting=("auto", "dvgrab", "ffmpeg")[ADDON.getSettingInt("receiver")],
         split=ADDON.getSettingBool("split_scenes"),
+        on_closed=queue_conversion,
     )
     sup = Supervisor(
         cfg, Clock(monitor), bus,
@@ -235,7 +260,12 @@ def main():
         log=log, notify=notify, fatal_errors=(FireWireError,),
     )
     overlay.handler = sup.on_action
-    sup.run()
+    home = xbmcgui.Window(10000)
+    home.setProperty(ACTIVE_PROPERTY, "1")    # the conversion service pauses
+    try:
+        sup.run()
+    finally:
+        home.clearProperty(ACTIVE_PROPERTY)
 
 
 main()

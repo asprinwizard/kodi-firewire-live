@@ -245,12 +245,14 @@ class Capture:
     name = "capture"
     dv_meta_trusted = True        # DV frames carry the tape's own packs
 
-    def __init__(self, ffmpeg, mode, port, log=print, split=True, date_gap_s=None):
+    def __init__(self, ffmpeg, mode, port, log=print, split=True, date_gap_s=None,
+                 on_closed=None):
         self.ffmpeg = ffmpeg
         self.mode = mode
         self.log = log
         self.split = split
         self.date_gap_s = date_gap_s
+        self.on_closed = on_closed        # on_closed(path): a recording is finished
         self.last_data = None
         self.error = None
         self.clips = 0
@@ -354,21 +356,29 @@ class Capture:
 
     # --- recording -------------------------------------------------------
 
+    def _close_file(self, f, path):
+        try:
+            f.close()
+        except OSError:
+            pass
+        self.log(f"recording closed: {path}")
+        try:
+            finished = os.path.getsize(path) > 0       # empty .mkv files are removed
+        except OSError:
+            finished = False
+        if finished and self.on_closed:
+            try:
+                self.on_closed(path)
+            except Exception as e:    # never let a hook break recording
+                self.log(f"after-recording hook failed: {e}")
+
     def _close_async(self, f, path):
         """Finalising an .mkv takes a moment; never hold up the live feed."""
-        def finish():
-            try:
-                f.close()
-            except OSError:
-                pass
-            self.log(f"recording closed: {path}")
-        t = threading.Thread(target=finish, daemon=True)
+        t = threading.Thread(target=self._close_file, args=(f, path), daemon=True)
         t.start()
         self._closing.append(t)
 
     def _finish(self, rec):
-        if isinstance(rec, clips.HdvClipRecorder):
-            rec.close_file = self._close_async
         rec.close()
 
     def start_recording(self, folder):
@@ -383,6 +393,7 @@ class Capture:
             rec.close_file = self._close_async
         else:
             rec = clips.DvClipRecorder(folder, self.log, splitter, use_meta=self.dv_meta_trusted)
+            rec.close_file = self._close_file
         with self._lock:
             if self._rec is not None:
                 self._finish(self._rec)
@@ -545,11 +556,11 @@ class Receivers:
     MAX_DVGRAB_FAILURES = 2
 
     def __init__(self, ffmpeg, port, guid="", log=print, setting="auto", dvgrab=None,
-                 split=True, date_gap_s=None, make_dvgrab=None, make_ffmpeg=None):
+                 split=True, date_gap_s=None, on_closed=None, make_dvgrab=None, make_ffmpeg=None):
         self.log = log
         self.setting = setting
         self.dvgrab = dvgrab or shutil.which("dvgrab")
-        kw = dict(split=split, date_gap_s=date_gap_s)
+        kw = dict(split=split, date_gap_s=date_gap_s, on_closed=on_closed)
         self.make_dvgrab = make_dvgrab or (lambda mode: DvgrabCapture(
             ffmpeg, mode, port, guid, log, dvgrab=self.dvgrab, **kw))
         self.make_ffmpeg = make_ffmpeg or (lambda mode: FfmpegCapture(

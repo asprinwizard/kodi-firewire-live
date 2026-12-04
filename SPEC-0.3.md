@@ -399,6 +399,36 @@ Still to confirm on hardware (§7 of tests/HARDWARE-TESTS.md):
 - Not yet: `.srt` sidecar, pre-roll, DVCAM/DVCPRO25 labels, a recording-date-gap
   setting (the splitter supports it; no setting yet).
 
+### 0.5 implementation notes (2026-12-04, box offline while built)
+
+As F5, with these decisions:
+- **Queue**: the live script enqueues each finished recording (capture `on_closed` hook,
+  only non-empty files) as one JSON file per job in the profile's `queue/`; atomic writes,
+  no locking, survives restarts. Only recordings made while conversion is on are queued;
+  nothing scans the folder.
+- **Service** (`service.py`, `xbmc.service` start=login) ticks every 2 s through
+  `convert.Worker`. Busy = `Player.isPlayingVideo()` or the home-window property
+  `firewire_live.active` (set by default.py for the whole session, including the
+  waiting phase). Busy → the running ffmpeg is SIGSTOPped (keeps its progress), nothing
+  new starts, no notifications. Kodi exit → the encoder is killed, the partial file
+  removed, the job stays queued (restarts from 0 next time).
+- **Plan** (`convert.plan`, from ffprobe): bwdif send_field with explicit parity (DV bff,
+  MPEG-2 tff unless tagged bottom-first), deint=all; 720p/progressive untouched; DAR from
+  ffprobe (DV aspect flag), else SAR×size; 1080 → scale to DAR×1080, pad to 1920; source
+  → square pixels at source height. x264 `high` / x265 `hvc1`, CRF 18/20/23 and 20/22/25,
+  presets veryfast/medium/slow; AAC 192k stereo from the first audio stream (DV 4-ch:
+  ch 1-2); `-map_metadata 0` + `use_metadata_tags` + creation_time from DATE_RECORDED or
+  the file name; faststart.
+- **Verify**: output duration within 0.25 s of the source (F5 said 1 frame; container
+  durations differ by tens of ms with AAC priming, and a truncated output is off by far
+  more; tune after real runs). Then rename `.converting.mp4` → `.mp4`; delete the source
+  only with the setting on. Failed jobs move to `queue/failed`.
+- Software only. VAAPI waits for T4b (driver install); the encoder choice is one place
+  in `CODECS`.
+- Tests: 95 in all (plans for HDV/DV 4:3/16:9/NTSC/720p/source size, queue, Conversion
+  with fake ffmpeg/ffprobe subprocesses incl. pause/resume/cancel and verification,
+  Worker), mutation-checked.
+
 ## Not in scope
 
 - Controlling the camera from the Kodi remote (play/stop/rewind over AV/C). Possible

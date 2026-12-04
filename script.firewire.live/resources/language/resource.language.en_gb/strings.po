@@ -118,3 +118,83 @@ msgstr ""
 msgctxt "#30029"
 msgid "dvgrab passes the tape's own data through, which scene splitting and recording dates need. ffmpeg is the receiver from earlier versions; Automatic falls back to it if dvgrab fails."
 msgstr ""
+
+msgctxt "#30030"
+msgid "Conversion"
+msgstr ""
+
+msgctxt "#30031"
+msgid "Convert recordings to"
+msgstr ""
+
+msgctxt "#30032"
+msgid "After each recording, make an .mp4 next to it that plays anywhere: deinterlaced to 50 (or 60) frames a second, square pixels. Runs in the background only while Kodi isn't playing video; an hour of tape can take several hours."
+msgstr ""
+
+msgctxt "#30033"
+msgid "Don't convert"
+msgstr ""
+
+msgctxt "#30034"
+msgid "H.264 .mp4"
+msgstr ""
+
+msgctxt "#30035"
+msgid "H.265 .mp4 (smaller, slower)"
+msgstr ""
+
+msgctxt "#30036"
+msgid "Size"
+msgstr ""
+
+msgctxt "#30037"
+msgid "1920×1080"
+msgstr ""
+
+msgctxt "#30038"
+msgid "Same as the tape"
+msgstr ""
+
+msgctxt "#30039"
+msgid "Quality"
+msgstr ""
+
+msgctxt "#30040"
+msgid "Higher"
+msgstr ""
+
+msgctxt "#30041"
+msgid "Standard"
+msgstr ""
+
+msgctxt "#30042"
+msgid "Smaller files"
+msgstr ""
+
+msgctxt "#30043"
+msgid "Encoding speed"
+msgstr ""
+
+msgctxt "#30044"
+msgid "Faster (bigger files)"
+msgstr ""
+
+msgctxt "#30045"
+msgid "Balanced"
+msgstr ""
+
+msgctxt "#30046"
+msgid "Slower (smaller files)"
+msgstr ""
+
+msgctxt "#30047"
+msgid "Same picture quality at every speed; slower makes smaller files."
+msgstr ""
+
+msgctxt "#30048"
+msgid "Delete the original after converting"
+msgstr ""
+
+msgctxt "#30049"
+msgid "Only once the .mp4 has been checked to be as long as the original. The original is the lossless copy of the tape: keep it unless space is short."
+msgstr ""

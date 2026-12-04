@@ -159,6 +159,24 @@ pause and a play in the 10 s.
 Claude checks `/tmp/firewire-live.log` (`recording to … (scene start)` lines) and the files
 (`ffprobe` start frame, duration, tags).
 
+## 8. 0.5 checks (conversion)
+
+No camera needed for most of it. Install 0.5.x and **restart Kodi** (the service
+starts at login).
+
+First Claude runs `convert.py` by hand on a real HDV `.mkv` and DV `.dv` from
+`/srv/firewire-live` (speed *Faster*), and checks: duration matches, 1920×1080, 50 fps,
+square pixels, no combing on a still frame grab, A/V in sync, `creation_time` and tags.
+
+| # | You do | Expected |
+|---|---|---|
+| 8.1 | Settings → Conversion → H.264, speed Faster; record ~30 s from a tape; exit | Within a few seconds, `/tmp/firewire-live-convert.log` shows `converting …`; an `.mp4` appears next to the `.mkv`; notification "Converted …" |
+| 8.2 | Start a long conversion (a few minutes of tape), then play any video in Kodi | Log: `pausing conversion`; playback smooth; after stopping: `resuming` |
+| 8.3 | Start FireWire Live during a conversion | Paused for the whole session, including while the tape is stopped |
+| 8.4 | Reboot mid-conversion | After restart it starts again; no `.converting.mp4` left behind at the end |
+| 8.5 | Play the `.mp4` in Kodi | Plays at 50p, picture fills the screen (DV 4:3 pillarboxed) |
+| 8.6 | Delete-original on, convert one file | `.mkv` gone only after `.mp4` exists |
+
 ## After the session
 
 Claude writes the results into SPEC-0.3.md (T1–T3, T5, T6), updates the plan if anything

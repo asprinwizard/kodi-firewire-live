@@ -19,6 +19,8 @@ HDV/DV camera ──FireWire──▶ dvgrab (or ffmpeg) ──MPEG-TS over loca
   counter while recording.
 - Recordings are split into a file per scene, named from when the scene was recorded
   (needs `dvgrab`).
+- Optionally, each recording is converted in the background to an H.264/H.265 `.mp4`
+  that plays anywhere, while Kodi is otherwise idle.
 
 See [SPEC.md](SPEC.md) for the design.
 
@@ -148,6 +150,31 @@ For editors that don't open MKV (Premiere Pro, Final Cut), re-wrap to `.m2t` los
 ffmpeg -i 2026-12-01_214146.mkv -map 0 -c copy -f mpegts 2026-12-01_214146.m2t
 ```
 
+### Converting to .mp4
+
+The native files are lossless copies of the tape, but interlaced, in MPEG-2 or DV, and
+(for HDV) with non-square pixels. Turn on *Conversion → Convert recordings to* to also get
+an `.mp4` next to each recording that plays anywhere:
+
+- deinterlaced to one frame per field (1080i50 → 1080p50, PAL DV → 50p, NTSC → 59.94p),
+  with the field order set from the format (HDV top field first, DV bottom field first);
+- square pixels at 1920×1080 (4:3 DV is pillarboxed), or at the tape's own size;
+- H.264 or H.265 with AAC stereo; the recording date goes into the file's
+  `creation_time` (and the MKV's tags are kept).
+
+Conversion runs in the add-on's background service, one file at a time at the lowest CPU
+priority, and **pauses while Kodi plays any video**, FireWire Live included. It's slow on
+a small box: on media08 (Core i3-8100T), an hour of HDV takes about 1 hour at *Faster*,
+3.5 hours at *Balanced* with H.264, and about 7 hours with H.265. Jobs survive a restart;
+a conversion cut short starts again from the beginning.
+
+The `.mp4` is written as `NAME.converting.mp4` and renamed when it's finished and
+`ffprobe` shows it's as long as the original. Only then, and only if you turn it on, is
+the original deleted. Failed jobs are set aside (in the add-on's profile folder,
+`queue/failed`) and logged to `/tmp/firewire-live-convert.log`.
+
+Only recordings made after conversion is turned on are converted.
+
 ## Settings
 
 | Category | Setting | Default | Notes |
@@ -158,6 +185,11 @@ ffmpeg -i 2026-12-01_214146.mkv -map 0 -c copy -f mpegts 2026-12-01_214146.m2t
 | Recording | When the tape pauses | Close the file | Or *Continue the same file*: the ring shows and the counter freezes while paused, as nothing is written |
 | Recording | Split recordings at scene changes | on | A file per scene, named from its recording date (dvgrab receiver) |
 | Recording | Counter shows | Time in this clip | Footage written to the current file (matches its length). Or *Time since Record was pressed* (clock time) |
+| Conversion | Convert recordings to | Don't convert | *H.264 .mp4* or *H.265 .mp4* (smaller files, about twice as slow) |
+| Conversion | Size | 1920×1080 | Or *Same as the tape* (square pixels: HDV 1920×1080, PAL DV 768×576) |
+| Conversion | Quality | Standard | CRF 20 (H.264) / 22 (H.265). *Higher*: 18/20. *Smaller files*: 23/25. |
+| Conversion | Encoding speed | Balanced | x264/x265 preset *medium*. *Faster*: veryfast (bigger files), *Slower*: slow (smaller). Same picture quality. |
+| Conversion | Delete the original after converting | off | Only after the `.mp4` is verified |
 | Advanced | Receiver | Automatic | *Automatic* uses dvgrab if it's installed, and falls back to ffmpeg if dvgrab fails twice in a row. Or force *dvgrab* or *ffmpeg*. |
 | Advanced | Loopback UDP port | 12345 | Local port between the add-on and Kodi |
 | Advanced | ffmpeg path | `/usr/bin/ffmpeg` | |
@@ -211,6 +243,9 @@ kodi-send --action="PlayMedia(udp://@127.0.0.1:12345)"
 - `script.firewire.live/resources/lib/clips.py`, `tapemeta.py`: clip splitting and the
   tape's metadata (timecode, recording date, scene starts). `python3 clips.py FILE`
   lists the scenes in a raw `.dv` or `.m2t`.
+- `script.firewire.live/service.py` and `resources/lib/convert.py`: the background
+  conversion (queue, ffmpeg plan, pause/resume, verification). `python3 convert.py FILE
+  [h264|h265]` converts one file from a shell.
 - `tools/fake_scenes.py`: adds HDV scene metadata to a recording that has none, for
   testing splitting on real video.
 - `build.sh`: packages `dist/script.firewire.live-<version>.zip`
