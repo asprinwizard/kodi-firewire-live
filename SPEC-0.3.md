@@ -302,6 +302,7 @@ TI/LSI card as the fix.
 | **0.3** | Supervisor refactor and tests (below). F1 data-first waiting with back-off. Kodi-playback restart on resume. F4 armed recording (data-triggered). F2 measurement plus winning levers. Settings restructure. | T1, T3 |
 | **0.4** | dvgrab receiver (or helper-process fallback). True raw `.dv`. F3 clip splitting (DV, then HDV). Pre-roll. MKV tags. DVCAM/DVCPRO25 labelling. | T2, T5, T6 |
 | **0.5** | `xbmc.service` conversion queue, H.264/H.265 1080p | T4 |
+| **0.6** | 0.4 leftovers: pre-roll, `.srt`, recording-date-gap setting, DV format label | T2, T5 |
 
 ## Testing
 
@@ -397,7 +398,7 @@ Still to confirm on hardware (§7 of tests/HARDWARE-TESTS.md):
   expected, so timecode only from the GOP header (not parsed yet) and no splitting.
 - T5 (DV): REC ST and dates on real DV tapes via dvgrab.
 - Not yet: `.srt` sidecar, pre-roll, DVCAM/DVCPRO25 labels, a recording-date-gap
-  setting (the splitter supports it; no setting yet).
+  setting (the splitter supports it; no setting yet). Done in 0.6.
 
 ### 0.5 implementation notes (2026-12-04, box offline while built)
 
@@ -429,6 +430,33 @@ As F5, with these decisions:
   with fake ffmpeg/ffprobe subprocesses incl. pause/resume/cancel and verification,
   Worker), mutation-checked.
 
+
+### 0.6 implementation notes (2026-12-04, box offline while built)
+
+The 0.4 leftovers:
+- **Pre-roll** (setting Off / 2 s / 5 s, default 2 s): while not recording, `Capture`
+  keeps the last N seconds of what it would record (HDV demux chunks, DV frames). On ●
+  the recorder replays them between `begin_preroll()` and `end_preroll()`. While held
+  nothing is written or counted, and a clip start inside the pre-roll throws away what
+  came before it, so there's no stub file of the previous scene. Only entries newer than
+  N seconds are used, and the supervisor calls `forget_preroll()` on every tick that
+  isn't footage (paused, winding, no data), so nothing from a pause, including a DV
+  camera's paused still frames, which the ffmpeg receiver can't tell apart. The HDV
+  recorder starts at the first GOP in the pre-roll as usual. The on-screen counter
+  still starts at 0.
+- **`.srt`** (setting, default off): `SrtWriter` writes a cue each time the recording
+  date/time (to the second) changes, text like `14 Jun 2007  10:15:03`. Position in the
+  file: DV by frame count (25 or 30000/1001 fps); HDV by each GOP's PTS, a jump counting
+  as one usual GOP (as `TimestampFixer` closes it). Same stem as the recording, so Kodi
+  also uses it for the converted `.mp4`. No file without dates (ffmpeg DV, JVC).
+- **Recording-date gap**: setting Off / 1 min / 5 min / 15 min / 1 h, passed to
+  `ClipSplitter(date_gap_s)` (unchanged since 0.4). Shown only when splitting is on.
+- **DV format label**: `tapemeta.dv_format()`: APT 0 = "DV/DVCAM", else "DVCPRO", plus
+  PAL/NTSC from DSF. Logged once per capture (dvgrab only: ffmpeg rewrites the header).
+  Nothing on screen.
+- Tests: 112 (17 new, plus a supervisor check), mutation-checked.
+- To check on hardware (§9 of tests/HARDWARE-TESTS.md): pre-roll on a late press, `.srt`
+  timing against the picture over a long HDV clip, DVCPRO label if a deck turns up.
 ## Not in scope
 
 - Controlling the camera from the Kodi remote (play/stop/rewind over AV/C). Possible

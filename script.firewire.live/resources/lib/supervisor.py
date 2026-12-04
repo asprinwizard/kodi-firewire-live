@@ -14,7 +14,7 @@ Interfaces it expects (duck-typed):
   make_capture(mode) -> capture         see capture.Capture: last_data, alive(),
                                         stalled(s), stop()->clean, stderr_tail(),
                                         recording, start_recording(folder),
-                                        stop_recording(), error
+                                        stop_recording(), forget_preroll(), error
   player.play(url), player.stop_quietly(), player.is_playing(),
   player.is_playing_video(), player.position() -> s|None,
   player.user_stopped, player.expect_stop
@@ -244,6 +244,9 @@ class Supervisor:
                     self.log(f"cannot record: {e}", error=True)
                     self.notify(f"Cannot record to {self.cfg.rec_folder}")
                     self.recording, self.rec_pressed = False, None
+            elif not self.cap.recording and not self.footage():
+                # Pre-roll must not reach back into a pause (DV still frames).
+                self.cap.forget_preroll()
         if self.clip_started is not None and not (self.cap and self.cap.recording):
             self.clip_started = None          # file closed underneath us (restart)
         if self.clip_started is not None and self.cap.clips != self.clips_seen:

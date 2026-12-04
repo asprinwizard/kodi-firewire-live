@@ -198,3 +198,59 @@ msgstr ""
 msgctxt "#30049"
 msgid "Only once the .mp4 has been checked to be as long as the original. The original is the lossless copy of the tape: keep it unless space is short."
 msgstr ""
+
+msgctxt "#30050"
+msgid "Also split when the recording time jumps by more than"
+msgstr ""
+
+msgctxt "#30051"
+msgid "Off"
+msgstr ""
+
+msgctxt "#30052"
+msgid "1 minute"
+msgstr ""
+
+msgctxt "#30053"
+msgid "5 minutes"
+msgstr ""
+
+msgctxt "#30054"
+msgid "15 minutes"
+msgstr ""
+
+msgctxt "#30055"
+msgid "1 hour"
+msgstr ""
+
+msgctxt "#30056"
+msgid "For tapes whose scene markers are missing: start a new file where the recording date/time on the tape jumps forward by more than this, or goes backwards."
+msgstr ""
+
+msgctxt "#30057"
+msgid "Keep footage from before Record is pressed"
+msgstr ""
+
+msgctxt "#30058"
+msgid "Off"
+msgstr ""
+
+msgctxt "#30059"
+msgid "2 seconds"
+msgstr ""
+
+msgctxt "#30060"
+msgid "5 seconds"
+msgstr ""
+
+msgctxt "#30061"
+msgid "The file starts this much earlier than the moment you pressed Record, but never before the start of the scene or a pause. The counter still starts at 0."
+msgstr ""
+
+msgctxt "#30062"
+msgid "Write subtitles with the recording date"
+msgstr ""
+
+msgctxt "#30063"
+msgid "Saves an .srt next to each recording showing the date and time it was filmed. Kodi shows it when the file (or its converted .mp4) plays. Only for tapes that carry a date (DV via dvgrab, Sony/Canon HDV)."
+msgstr ""

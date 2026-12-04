@@ -111,6 +111,7 @@ class Capture:
         self.data_after, self.dies_at, self.rec_fails = data_after, dies_at, rec_fails
         self.exits_when_stopped, self.match_mode = exits_when_stopped, match_mode
         self.scenes_at = scenes_at       # tape times where a new scene starts
+        self.forgets = []                # times forget_preroll() was called
         self.recording = False
         self.error = None
         self.stopped = False
@@ -159,6 +160,9 @@ class Capture:
         self._clips = getattr(self, "_clips", 0) + 1
         self.w.ev("cap.rec_start", self.mode)
         return folder + "/x"
+
+    def forget_preroll(self):
+        self.forgets.append(self.w.t)
 
     def stop_recording(self):
         if self.recording:
@@ -633,7 +637,8 @@ class TestSupervisor(unittest.TestCase):
     def test_still_frames_while_paused_are_shown_but_not_recorded(self):
         # DV camcorders keep sending still frames while paused.
         w = World(transport=timeline((0, PLAY), (20, PAUSE), (30, PLAY)), data=lambda t: True)
-        s = make(w)
+        caps = []
+        s = make(w, capture=lambda w_, m: caps.append(Capture(w_, m)) or caps[-1])
         w.at(5, press(s, sv.ACTION_RECORD))
         w.at(40, press(s, sv.ACTION_STOP))
         s.run()
@@ -642,6 +647,13 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(n.count("cap.rec_start"), 2)
         rec_stops = [e[0] for e in w.events if e[1] == "cap.rec_stop"]
         self.assertTrue(any(20 <= t < 22 for t in rec_stops))
+        # Pre-roll at the second file can't include paused frames: forgotten
+        # through the pause, up to about the poll before play resumed.
+        resumed = [e[0] for e in w.events if e[1] == "cap.rec_start"][1]
+        forgets = caps[0].forgets
+        self.assertFalse([t for t in forgets if 1 <= t < 20], "not while playing")
+        self.assertGreaterEqual(max(forgets), 29)
+        self.assertLessEqual(max(forgets), resumed)
 
     def test_scene_split_restarts_the_clip_counter(self):
         w = World()

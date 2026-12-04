@@ -177,6 +177,17 @@ square pixels, no combing on a still frame grab, A/V in sync, `creation_time` an
 | 8.5 | Play the `.mp4` in Kodi | Plays at 50p, picture fills the screen (DV 4:3 pillarboxed) |
 | 8.6 | Delete-original on, convert one file | `.mkv` gone only after `.mp4` exists |
 
+## 9. 0.6 checks (pre-roll, subtitles)
+
+| # | You do | Expected |
+|---|---|---|
+| 9.1 | Tape playing mid-scene; press ● | The file starts about 2 s before the press |
+| 9.2 | Press ● about 1 s after a scene change | The file starts at the scene change, not before; no tiny file of the previous scene |
+| 9.3 | Pause, wait 5 s, press ● (armed), play | The file starts when play resumes, nothing from before the pause |
+| 9.4 | Subtitles on; record a few minutes of HDV and of DV; play each in Kodi | Date and time shown, changing each second, still in step at the end |
+| 9.5 | Same with conversion on; play the `.mp4` | The same subtitles appear |
+| 9.6 | DV tape via dvgrab | The log shows `tape format: DV/DVCAM PAL` (or DVCPRO for a DVCPRO deck) |
+
 ## After the session
 
 Claude writes the results into SPEC-0.3.md (T1–T3, T5, T6), updates the plan if anything

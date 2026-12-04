@@ -122,6 +122,21 @@ Each file is named from the date and time its scene was recorded, e.g.
 has no recording date, the file is named by the current time. HDV `.mkv` files also carry
 the recording date and the start timecode as tags (`DATE_RECORDED`, `TIMECODE`).
 
+Pressing ● also keeps the **2 seconds before** it was pressed (setting *Keep footage from
+before Record is pressed*), so a late press doesn't lose a scene's opening. That footage
+never reaches back past the start of the scene or a pause.
+
+Optionally, an `.srt` subtitle file next to each recording shows the date and time it was
+filmed, changing each second, like a camcorder's date display (setting *Write subtitles
+with the recording date*). Kodi shows it with the recording and with its converted `.mp4`,
+which has the same name.
+
+For tapes whose scene markers are missing, you can also split where the recording time
+jumps by more than a minute, 5 minutes, and so on.
+
+With the dvgrab receiver, the log's first lines name the DV format: *DV/DVCAM* (they're
+recorded identically, so can't be told apart) or *DVCPRO*, and PAL or NTSC.
+
 Scene splitting and recording dates need the dvgrab receiver (see *Requirements*). With the
 ffmpeg receiver, HDV and DV recordings are one file per Record press, named by the
 current time: ffmpeg drops HDV's scene data and rewrites DV's.
@@ -184,6 +199,9 @@ Only recordings made after conversion is turned on are converted.
 | Recording | Wait for footage | on | Record only while the tape plays or the camera is live. Off: also record the still frames some DV cameras send while paused. |
 | Recording | When the tape pauses | Close the file | Or *Continue the same file*: the ring shows and the counter freezes while paused, as nothing is written |
 | Recording | Split recordings at scene changes | on | A file per scene, named from its recording date (dvgrab receiver) |
+| Recording | Also split when the recording time jumps by more than | Off | 1 minute to 1 hour. For tapes without scene markers. Shown at settings level *Standard* and above. |
+| Recording | Keep footage from before Record is pressed | 2 seconds | Or Off, or 5 seconds. Never earlier than the scene's start or a pause. The counter still starts at 0. |
+| Recording | Write subtitles with the recording date | off | An `.srt` per file. Needs dates on the tape (DV via dvgrab, Sony/Canon HDV). |
 | Recording | Counter shows | Time in this clip | Footage written to the current file (matches its length). Or *Time since Record was pressed* (clock time) |
 | Conversion | Convert recordings to | Don't convert | *H.264 .mp4* or *H.265 .mp4* (smaller files, about twice as slow) |
 | Conversion | Size | 1920×1080 | Or *Same as the tape* (square pixels: HDV 1920×1080, PAL DV 768×576) |

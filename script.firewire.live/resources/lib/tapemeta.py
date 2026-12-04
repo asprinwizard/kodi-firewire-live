@@ -54,6 +54,15 @@ def dv_frame_size(header):
     return 144000 if header[3] & 0x80 else 120000
 
 
+def dv_format(frame):
+    """What the DIF header says the tape is. APT (byte 4, bits 0-2) is 0 for
+    consumer DV (IEC 61834) and 1 for DVCPRO (SMPTE 314M, 25 Mb/s). DVCAM is
+    recorded exactly like DV, so it can't be told apart and shows as DV."""
+    system = "PAL" if frame[3] & 0x80 else "NTSC"
+    kind = "DV/DVCAM" if frame[4] & 0x07 == 0 else "DVCPRO"
+    return f"{kind} {system}"
+
+
 def _dv_packs(frame, first_block, blocks, per_block, stride, skip):
     """Yields 5-byte packs (id first) from the given DIF blocks of each sequence."""
     seqs = 12 if len(frame) >= 144000 else 10

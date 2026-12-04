@@ -38,6 +38,8 @@ REFRESH_SETTING = "videoplayer.adjustrefreshrate"
 REFRESH_ON_START = 3   # "On start": switch when video starts, don't switch back on stop
 QUEUE_DIR = os.path.join(PROFILE, "queue")   # conversion jobs, run by service.py
 ACTIVE_PROPERTY = "firewire_live.active"     # on the home window while a session runs
+SPLIT_GAPS_S = (None, 60, 300, 900, 3600)          # setting split_gap
+PREROLL_S = (0, 2, 5)                              # setting preroll
 
 
 def log(msg, error=False):
@@ -251,6 +253,9 @@ def main():
         ffmpeg, cfg.port, cfg.guid, log,
         setting=("auto", "dvgrab", "ffmpeg")[ADDON.getSettingInt("receiver")],
         split=ADDON.getSettingBool("split_scenes"),
+        date_gap_s=SPLIT_GAPS_S[ADDON.getSettingInt("split_gap")],
+        preroll_s=PREROLL_S[ADDON.getSettingInt("preroll")],
+        srt=ADDON.getSettingBool("write_srt"),
         on_closed=queue_conversion,
     )
     sup = Supervisor(

@@ -11,7 +11,12 @@ stream is held one GOP (about 0.5 s) before it's written, so a flag seen
 anywhere in a GOP can still start the new file at that GOP's beginning.
 
 Files are named from the clip's recording date/time when the tape has one,
-else the system time.
+else the system time. Optionally an .srt next to each file shows that date and
+time while it plays (like dvgrab -srt).
+
+Pre-roll: begin_preroll() ... end_preroll() feeds footage from before Record
+was pressed. Nothing is written until end_preroll(), and a clip start inside
+the pre-roll drops what came before it, so no stub file of the previous scene.
 
 No Kodi imports. Offline: python3 clips.py FILE.dv|FILE.m2t  (lists the clips)
 """
@@ -123,6 +128,21 @@ class HdvDemux:
         return b"".join(out), gops, metas
 
 
+PTS_WRAP = 1 << 33
+
+
+def pes_pts(pkt):
+    """PTS (90 kHz) of the PES that starts in this TS packet, or None."""
+    if len(pkt) < TS_PACKET or not pkt[1] & 0x40:
+        return None
+    afc = (pkt[3] >> 4) & 0x3
+    p = 4 + (1 + pkt[4] if afc & 0x2 else 0)
+    if p + 14 > TS_PACKET or pkt[p:p + 3] != b"\x00\x00\x01" or not pkt[p + 7] & 0x80:
+        return None
+    b = pkt[p + 9:p + 14]
+    return (((b[0] >> 1) & 0x07) << 30) | (b[1] << 22) | ((b[2] >> 1) << 15) | (b[3] << 7) | (b[4] >> 1)
+
+
 def unique_path(folder, base, ext):
     path, n = os.path.join(folder, base + ext), 1
     while os.path.exists(path):
@@ -137,29 +157,151 @@ def clip_name(meta):
     return time.strftime(NAME_FORMAT)
 
 
+def srt_time(seconds):
+    ms = int(round(seconds * 1000))
+    return "%02d:%02d:%02d,%03d" % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
+
+
+SRT_FORMAT = "%d %b %Y  %H:%M:%S"
+
+
+class SrtWriter:
+    """Subtitles showing the recording date/time: a cue each time it changes.
+    at(seconds, recorded) for each frame or GOP, close(end). Cues are kept in
+    memory until open(path) (pre-roll), then written as they finish. No file
+    if the clip has no dates."""
+
+    def __init__(self, log=print):
+        self.log = log
+        self.path = None
+        self.cues = []            # finished cues, not yet written
+        self.count = 0
+        self.current = None       # (start seconds, text)
+        self._file = None
+
+    def open(self, path):
+        self.path = path
+        self._flush()
+
+    def at(self, seconds, recorded):
+        text = recorded.strftime(SRT_FORMAT) if recorded else None
+        if self.current and self.current[1] == text:
+            return
+        self._end_cue(seconds)
+        if text:
+            self.current = (seconds, text)
+
+    def _end_cue(self, seconds):
+        if self.current:
+            start, text = self.current
+            self.current = None
+            if seconds > start:
+                self.count += 1
+                self.cues.append(f"{self.count}\n{srt_time(start)} --> {srt_time(seconds)}\n{text}\n\n")
+                self._flush()
+
+    def _flush(self):
+        if self.path is None or not self.cues:
+            return
+        try:
+            if self._file is None:
+                self._file = open(self.path, "w", encoding="utf-8")
+            self._file.write("".join(self.cues))
+            self._file.flush()
+        except OSError as e:
+            self.log(f"subtitles not written: {e}")
+            self.path = None
+        self.cues = []
+
+    def close(self, seconds):
+        self._end_cue(seconds)
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError:
+                pass
+            self._file = None
+
+
+class _Held:
+    """Stands in for the file during pre-roll."""
+
+    def __init__(self, meta):
+        self.meta = meta
+        self.chunks = []
+
+    def write(self, data):
+        self.chunks.append(data)
+
+
 class _ClipRecorder:
-    """Common file handling. open_file(path, meta) -> file-like with write/close."""
+    """Common file handling. open_file(path, meta) -> file-like with write/close.
+    Subclasses track the play position in the file (position()) for the .srt."""
 
     ext = ""
 
-    def __init__(self, folder, log, splitter, on_new_clip=None):
+    def __init__(self, folder, log, splitter, on_new_clip=None, srt=False):
         self.folder, self.log, self.splitter = folder, log, splitter
         self.on_new_clip = on_new_clip or (lambda path, meta, reason: None)
+        self.write_srt = srt
+        self.srt = None
         self.file = None
         self.path = None
         self.clips = 0
         self.error = None
+        self.holding = False
         os.makedirs(folder, exist_ok=True)
 
+    def begin_preroll(self):
+        self.holding = True
+
+    def end_preroll(self):
+        """Open the file for what was held (if anything) and write it."""
+        self.holding = False
+        held = self.file
+        if isinstance(held, _Held):
+            self.file = None
+            self._open(held.meta, None, self.srt)
+            self._write(b"".join(held.chunks))
+
     def _new_file(self, meta, reason):
-        self._close_file()
+        srt = SrtWriter(self.log) if self.write_srt else None
+        if self.holding:
+            self.file, self.srt = _Held(meta), srt     # an earlier held clip is dropped
+        else:
+            self._close_file()
+        self._reset_position()
+        if not self.holding:
+            self._open(meta, reason, srt)
+
+    def _open(self, meta, reason, srt):
         self.path = unique_path(self.folder, clip_name(meta), self.ext)
         self.file = self.open_file(self.path, meta)
+        self.srt = srt
+        if srt:
+            srt.open(os.path.splitext(self.path)[0] + ".srt")
         self.clips += 1
         why = f" ({reason})" if reason else ""
         self.log(f"recording to {self.path}{why}"
                  + (f", tape {tc_text(meta.timecode)}" if meta and meta.timecode else ""))
         self.on_new_clip(self.path, meta, reason)
+
+    def _reset_position(self):
+        pass
+
+    def position(self):
+        return 0.0
+
+    def end_position(self):
+        return self.position()
+
+    def _subtitle(self, metas):
+        """Before writing footage at the current position."""
+        if self.srt:
+            for m in metas:
+                if m.recorded:
+                    self.srt.at(self.position(), m.recorded)
+                    return
 
     def _write(self, data):
         if self.file is None or not data:
@@ -174,7 +316,10 @@ class _ClipRecorder:
     def _close_file(self):
         f, path = self.file, self.path
         self.file = None
-        if f is not None:
+        if self.srt:
+            self.srt.close(self.end_position())
+            self.srt = None
+        if f is not None and not isinstance(f, _Held):
             self.close_file(f, path)
 
     def close_file(self, f, path):
@@ -192,12 +337,21 @@ class DvClipRecorder(_ClipRecorder):
 
     ext = ".dv"
 
-    def __init__(self, folder, log, splitter, on_new_clip=None, use_meta=True):
-        super().__init__(folder, log, splitter if use_meta else None, on_new_clip)
+    def __init__(self, folder, log, splitter, on_new_clip=None, use_meta=True, srt=False):
+        # Without trusted packs there are no dates, so never an .srt.
+        super().__init__(folder, log, splitter if use_meta else None, on_new_clip, srt)
         self.use_meta = use_meta
+        self.frames = 0
+        self.frame_s = 0.04
 
     def open_file(self, path, meta):
         return open(path, "wb", buffering=1024 * 1024)
+
+    def _reset_position(self):
+        self.frames = 0
+
+    def position(self):
+        return self.frames * self.frame_s
 
     def feed_frame(self, frame):
         if self.error:
@@ -213,6 +367,9 @@ class DvClipRecorder(_ClipRecorder):
         reason = self.splitter.check(meta) if self.splitter else None
         if self.file is None or reason:
             self._new_file(meta, reason if self.file is not None else None)
+        self.frame_s = 0.04 if len(frame) >= 144000 else 1001 / 30000
+        self._subtitle((meta,))
+        self.frames += 1
         self._write(frame)
 
     def close(self):
@@ -224,16 +381,41 @@ class HdvClipRecorder(_ClipRecorder):
 
     ext = ".mkv"
 
-    def __init__(self, folder, log, splitter, make_sink, demux, on_new_clip=None):
-        super().__init__(folder, log, splitter, on_new_clip)
+    def __init__(self, folder, log, splitter, make_sink, demux, on_new_clip=None, srt=False):
+        super().__init__(folder, log, splitter, on_new_clip, srt)
         self.make_sink = make_sink
         self.demux = demux
         self.gop = []             # the GOP being collected: data chunks
         self.gop_metas = []
         self.started = False      # seen a GOP start yet
+        self._reset_position()
 
     def open_file(self, path, meta):
         return self.make_sink(path, meta)
+
+    # Position in the file, from the PTS of each GOP's first picture. A jump
+    # (tape dropout, JVC) counts as one usual GOP, as TimestampFixer closes it.
+    def _reset_position(self):
+        self.pos = 0.0
+        self.last_pts = None
+        self.gop_s = 0.48
+
+    def position(self):
+        return self.pos
+
+    def end_position(self):
+        return self.pos + (self.gop_s if self.last_pts is not None else 0)
+
+    def _advance(self, gop_start):
+        pts = pes_pts(gop_start)
+        if pts is None:
+            return
+        if self.last_pts is not None:
+            d = ((pts - self.last_pts) % PTS_WRAP) / 90000
+            if 0 < d <= 2:
+                self.gop_s = d
+            self.pos += self.gop_s
+        self.last_pts = pts
 
     def feed(self, kept, gops, metas):
         """The output of HdvDemux.feed()."""
@@ -273,8 +455,13 @@ class HdvClipRecorder(_ClipRecorder):
         first = metas[0] if metas else None
         if self.file is None or reason:
             self._new_file(first, reason if self.file is not None else None)
+            self._advance(data[:TS_PACKET])
             prefix = (self.demux.pat or b"") + (self.demux.pmt or b"")
-            data = prefix + data
+            self._subtitle(metas)
+            self._write(prefix + data)
+            return
+        self._advance(data[:TS_PACKET])
+        self._subtitle(metas)
         self._write(data)
 
     def close(self):

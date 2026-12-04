@@ -18,6 +18,7 @@ DV:  raw frames are recorded to .dv (lossless) and transcoded to MPEG-2 in TS
 
 No Kodi imports, so this can be tested from a shell (see __main__).
 """
+import collections
 import os
 import queue
 import shutil
@@ -246,12 +247,16 @@ class Capture:
     dv_meta_trusted = True        # DV frames carry the tape's own packs
 
     def __init__(self, ffmpeg, mode, port, log=print, split=True, date_gap_s=None,
-                 on_closed=None):
+                 on_closed=None, preroll_s=0, srt=False):
         self.ffmpeg = ffmpeg
         self.mode = mode
         self.log = log
         self.split = split
         self.date_gap_s = date_gap_s
+        self.preroll_s = preroll_s        # footage kept from before Record is pressed
+        self.srt = srt                    # .srt with the recording date next to each file
+        self._ring = collections.deque()  # (time, chunk or frame) while not recording
+        self._dv_format = None
         self.on_closed = on_closed        # on_closed(path): a recording is finished
         self.last_data = None
         self.error = None
@@ -313,6 +318,8 @@ class Capture:
                     if self._rec is not None:
                         self._rec.feed(kept, gops, metas)
                         self._check_rec()
+                    else:
+                        self._remember((kept, gops, metas))
 
     def _frames(self, stream):
         """Whole raw DV frames from stream, resyncing on a frame header."""
@@ -341,10 +348,24 @@ class Capture:
                 yield frame
 
     def _record_frame(self, frame):
+        if self._dv_format is None and self.dv_meta_trusted:
+            self._dv_format = tapemeta.dv_format(frame)
+            self.log(f"tape format: {self._dv_format}")
         with self._lock:
             if self._rec is not None:
                 self._rec.feed_frame(frame)
                 self._check_rec()
+            else:
+                self._remember(frame)
+
+    def _remember(self, item):
+        """Pre-roll, with the lock held: the last preroll_s seconds."""
+        if not self.preroll_s:
+            return
+        now = time.monotonic()
+        self._ring.append((now, item))
+        while now - self._ring[0][0] > self.preroll_s:
+            self._ring.popleft()
 
     def _check_rec(self):
         """With the lock held, after feeding the recorder."""
@@ -389,16 +410,38 @@ class Capture:
         if self.mode == "hdv":
             def sink(path, meta):
                 return MkvRecorder(self.ffmpeg, path, self.log, meta)
-            rec = clips.HdvClipRecorder(folder, self.log, splitter, sink, self._demux)
+            rec = clips.HdvClipRecorder(folder, self.log, splitter, sink, self._demux,
+                                        srt=self.srt)
             rec.close_file = self._close_async
         else:
-            rec = clips.DvClipRecorder(folder, self.log, splitter, use_meta=self.dv_meta_trusted)
+            rec = clips.DvClipRecorder(folder, self.log, splitter, use_meta=self.dv_meta_trusted,
+                                       srt=self.srt)
             rec.close_file = self._close_file
         with self._lock:
             if self._rec is not None:
                 self._finish(self._rec)
             self._clip_base = self.clips
+            # Pre-roll: only footage from the last preroll_s seconds, so nothing
+            # from before a pause the tape is still in.
+            now = time.monotonic()
+            held = [item for t, item in self._ring if now - t <= self.preroll_s]
+            self._ring.clear()
+            rec.begin_preroll()
+            for item in held:
+                if self.mode == "hdv":
+                    rec.feed(*item)
+                else:
+                    rec.feed_frame(item)
+            rec.end_preroll()
             self._rec = rec
+            if held:
+                self.log(f"pre-roll: {len(held)} {'chunks' if self.mode == 'hdv' else 'frames'}")
+            self._check_rec()
+
+    def forget_preroll(self):
+        """Not footage now (tape paused or winding): drop the pre-roll."""
+        with self._lock:
+            self._ring.clear()
 
     def stop_recording(self):
         with self._lock:
@@ -556,11 +599,13 @@ class Receivers:
     MAX_DVGRAB_FAILURES = 2
 
     def __init__(self, ffmpeg, port, guid="", log=print, setting="auto", dvgrab=None,
-                 split=True, date_gap_s=None, on_closed=None, make_dvgrab=None, make_ffmpeg=None):
+                 split=True, date_gap_s=None, on_closed=None, preroll_s=0, srt=False,
+                 make_dvgrab=None, make_ffmpeg=None):
         self.log = log
         self.setting = setting
         self.dvgrab = dvgrab or shutil.which("dvgrab")
-        kw = dict(split=split, date_gap_s=date_gap_s, on_closed=on_closed)
+        kw = dict(split=split, date_gap_s=date_gap_s, on_closed=on_closed,
+                  preroll_s=preroll_s, srt=srt)
         self.make_dvgrab = make_dvgrab or (lambda mode: DvgrabCapture(
             ffmpeg, mode, port, guid, log, dvgrab=self.dvgrab, **kw))
         self.make_ffmpeg = make_ffmpeg or (lambda mode: FfmpegCapture(
