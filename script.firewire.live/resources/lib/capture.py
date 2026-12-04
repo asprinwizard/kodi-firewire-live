@@ -1,17 +1,26 @@
-"""Run ffmpeg against the camera, feed Kodi over loopback UDP, and record.
+"""Receive from the camera, feed Kodi over loopback UDP, and record.
 
-HDV: ffmpeg stream-copies the camera's MPEG-2 TS to stdout. That same TS goes
-     to Kodi and, while recording, to a second ffmpeg that re-wraps it as .mkv
-     (stream copy: bit-identical video/audio). MKV rather than .m2t because Kodi
-     trusts its frame rate and switches the display refresh rate before playback
-     starts; with .m2t it switches ~4 s in, blanking the screen.
-DV:  ffmpeg writes two outputs: raw DV frames on a second pipe (recorded to a
-     .dv file, lossless) and an MPEG-2 transcode in TS on stdout (for Kodi).
+Two receivers, same interface (see Capture):
+- DvgrabCapture (0.4, preferred): dvgrab -noavc writes the camera's raw stream
+  to stdout: the MPEG-2 TS for HDV, DIF frames for DV. Raw means the tape's
+  metadata (timecode, recording date, scene starts) is there for clip
+  splitting, and dvgrab keeps running through pauses and bus resets.
+- FfmpegCapture (0.1-0.3): ffmpeg's iec61883 input. HDV comes out re-muxed
+  without Sony's metadata stream, so HDV clips aren't split; DV is the same raw
+  frames as dvgrab gives.
+
+HDV: the TS goes to Kodi as is (minus Sony's private streams) and, while
+     recording, to a stream-copy ffmpeg that writes .mkv. MKV rather than .m2t
+     because Kodi trusts its frame rate and switches the display refresh rate
+     before playback starts; with .m2t it switches ~4 s in, blanking the screen.
+DV:  raw frames are recorded to .dv (lossless) and transcoded to MPEG-2 in TS
+     for Kodi.
 
 No Kodi imports, so this can be tested from a shell (see __main__).
 """
 import os
 import queue
+import shutil
 import signal
 import sys
 import socket
@@ -19,67 +28,16 @@ import subprocess
 import threading
 import time
 
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import clips  # noqa: E402
+import tapemeta  # noqa: E402
+
 TS_PACKET = 188
 UDP_PAYLOAD = TS_PACKET * 7
-DV_FRAME_625 = 144000  # PAL / 50 Hz
-DV_FRAME_525 = 120000  # NTSC / 60 Hz
-SEQUENCE_HEADER = b"\x00\x00\x01\xb3"   # MPEG-2: starts every GOP in HDV
-
-
-def _ts_payload(pkt):
-    afc = (pkt[3] >> 4) & 0x3
-    if not afc & 0x1:
-        return b""
-    start = 4 + (1 + pkt[4] if afc & 0x2 else 0)
-    return pkt[start:]
-
-
-def _psi_section(pkt):
-    payload = _ts_payload(pkt)
-    if not payload:
-        return b""
-    return payload[1 + payload[0]:]  # skip pointer_field
-
-
-class TsStartGate:
-    """Finds a clean place to start a .m2t recording: the first video packet that
-    begins a frame with an MPEG-2 sequence header (i.e. a new GOP). The latest
-    PAT and PMT are written first so the file is self-describing from byte 0."""
-
-    def __init__(self):
-        self.pat = self.pmt = None
-        self.pmt_pid = self.video_pid = None
-
-    @property
-    def ready(self):
-        return self.video_pid is not None
-
-    def scan(self, data, find_start):
-        """Track PAT/PMT in data (whole TS packets). If find_start, return the
-        offset of a clean start point in data, or None."""
-        for off in range(0, len(data), TS_PACKET):
-            pkt = data[off:off + TS_PACKET]
-            if pkt[0] != 0x47 or not pkt[1] & 0x40:   # sync byte, payload_unit_start
-                continue
-            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
-            if pid == 0:
-                sec = _psi_section(pkt)
-                for i in range(8, min(len(sec), 3 + ((sec[1] & 0x0F) << 8 | sec[2])) - 4, 4):
-                    if (sec[i] << 8 | sec[i + 1]) != 0:   # skip the network PID entry
-                        self.pat, self.pmt_pid = pkt, (sec[i + 2] & 0x1F) << 8 | sec[i + 3]
-                        break
-            elif pid == self.pmt_pid:
-                sec = _psi_section(pkt)
-                end = min(len(sec), 3 + ((sec[1] & 0x0F) << 8 | sec[2])) - 4
-                i = 12 + ((sec[10] & 0x0F) << 8 | sec[11])
-                while i + 5 <= end:
-                    if sec[i] in (0x01, 0x02):           # MPEG-1/2 video
-                        self.pmt, self.video_pid = pkt, (sec[i + 1] & 0x1F) << 8 | sec[i + 2]
-                        break
-                    i += 5 + ((sec[i + 3] & 0x0F) << 8 | sec[i + 4])
-            elif find_start and pid == self.video_pid and self.pat and SEQUENCE_HEADER in pkt:
-                return off
-        return None
+DV_HEADER = b"\x1f\x07\x00"    # DIF header block of sequence 0: a frame starts here
+DV_TRANSCODE = ["-c:v", "mpeg2video", "-q:v", "2", "-flags", "+ildct+ilme",
+                "-c:a", "mp2", "-b:a", "256k", "-f", "mpegts"]
 
 
 PTS_WRAP = 1 << 33          # MPEG timestamps are 33-bit, 90 kHz
@@ -205,16 +163,29 @@ class TimestampFixer:
         return bytes(buf) if buf is not None else data
 
 
+def mkv_tags(meta):
+    """ffmpeg -metadata options: when the clip was recorded and where it starts
+    on the tape, so they aren't only in the file name."""
+    out = []
+    if meta and meta.recorded:
+        out += ["-metadata", "DATE_RECORDED=" + meta.recorded.strftime("%Y-%m-%d %H:%M:%S")]
+    if meta and meta.timecode:
+        out += ["-metadata", "TIMECODE=" + clips.tc_text(meta.timecode)]
+    return out
+
+
 class MkvRecorder:
     """File-like sink: MPEG-TS in, .mkv out via a stream-copy ffmpeg. Writes go
     through a queue so a slow disk or ffmpeg can never stall the live feed."""
 
-    def __init__(self, ffmpeg, path, log):
+    def __init__(self, ffmpeg, path, log, meta=None):
         self.path, self.log, self.failed = path, log, None
-        self.proc = subprocess.Popen(
-            [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
-             "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy", "-f", "matroska", path],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # Video and audio only: the PMT still lists Sony's private streams.
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error",
+               "-f", "mpegts", "-i", "pipe:0", "-map", "0:v", "-map", "0:a?", "-c", "copy"]
+        cmd += mkv_tags(meta) + ["-f", "matroska", path]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE)
         self.fixer = TimestampFixer()
         self._q = queue.Queue()
         self._writer = threading.Thread(target=self._run, daemon=True)
@@ -265,178 +236,164 @@ class MkvRecorder:
 
 
 class Capture:
-    def __init__(self, ffmpeg, mode, port, guid="", log=print, input_args=None):
+    """Common part of the receivers.
+
+    Interface used by the supervisor: last_data, alive(), stalled(s),
+    stop() -> clean, stderr_tail(), recording, start_recording(folder),
+    stop_recording(), error, clips (count of files started)."""
+
+    name = "capture"
+    dv_meta_trusted = True        # DV frames carry the tape's own packs
+
+    def __init__(self, ffmpeg, mode, port, log=print, split=True, date_gap_s=None):
         self.ffmpeg = ffmpeg
         self.mode = mode
-        self._closing = []        # threads finalising .mkv files
         self.log = log
+        self.split = split
+        self.date_gap_s = date_gap_s
         self.last_data = None
         self.error = None
-        self._rec = None          # open file object while recording
-        self._rec_path = None
-        self._rec_started = False  # HDV: waiting for a GOP start before writing
-        self._gate = TsStartGate()
+        self.clips = 0
+        self._rec = None              # clips.HdvClipRecorder / DvClipRecorder
+        self._closing = []            # threads finalising .mkv files
         self._lock = threading.Lock()
+        self._demux = clips.HdvDemux()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
         self._dest = ("127.0.0.1", port)
         self._stderr = []
+        self._clip_base = 0
+        self._threads = []
+        self._procs = []              # (name, Popen), receiver first
 
-        if input_args is None:
-            input_args = ["-f", "iec61883", "-dvtype", mode]
-            if guid:
-                input_args += ["-dvguid", guid]
-            input_args += ["-i", "auto"]
-        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning"] + input_args
+    # --- plumbing --------------------------------------------------------
 
-        dv_read = None
-        pass_fds = ()
-        if mode == "hdv":
-            cmd += ["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-f", "mpegts", "pipe:1"]
-        else:
-            dv_read, dv_write = os.pipe()
-            pass_fds = (dv_write,)
-            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "dv", f"pipe:{dv_write}",
-                    "-map", "0:v:0", "-map", "0:a:0?",
-                    "-c:v", "mpeg2video", "-q:v", "2", "-flags", "+ildct+ilme",
-                    "-c:a", "mp2", "-b:a", "256k", "-f", "mpegts", "pipe:1"]
+    def _spawn(self, name, cmd, **kw):
+        self.log(f"{name}: " + " ".join(cmd))
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+        self._procs.append((name, p))
+        self._thread(self._drain_stderr, name, p)
+        return p
 
-        log("ffmpeg: " + " ".join(cmd))
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, pass_fds=pass_fds)
-        threads = [self._pump_ts, self._drain_stderr]
-        if dv_read is not None:
-            os.close(dv_write)
-            self._dv = os.fdopen(dv_read, "rb", buffering=0)
-            threads.append(self._pump_dv)
-        self._threads = [threading.Thread(target=t, daemon=True) for t in threads]
-        for t in self._threads:
-            t.start()
+    def _thread(self, fn, *args):
+        t = threading.Thread(target=fn, args=args, daemon=True)
+        self._threads.append(t)
+        t.start()
 
-    # --- pumps -----------------------------------------------------------
+    def _drain_stderr(self, name, proc):
+        for raw in proc.stderr:
+            for line in raw.decode(errors="replace").replace("\r", "\n").splitlines():
+                line = line.strip()
+                if line:
+                    self._stderr = (self._stderr + [f"{name}: {line}"])[-20:]
+                    self.log(f"{name}: {line}")
 
-    def _pump_ts(self):
-        """stdout (MPEG-TS) -> UDP to Kodi, and to the .m2t file in HDV mode."""
-        buf = bytearray()
-        out = self.proc.stdout
+    def _send(self, data):
+        for i in range(0, len(data), UDP_PAYLOAD):
+            try:
+                self._sock.sendto(data[i:i + UDP_PAYLOAD], self._dest)
+            except OSError:
+                pass  # nobody listening yet; Kodi catches up from the next PAT
+
+    def _pump_ts(self, stream, record):
+        """MPEG-TS from stream -> Kodi, and to the recorder if record (HDV)."""
         while True:
-            chunk = out.read1(65536)
+            chunk = stream.read1(65536)
             if not chunk:
                 break
             self.last_data = time.monotonic()
-            buf += chunk
-            usable = len(buf) - len(buf) % TS_PACKET
-            if not usable:
+            kept, gops, metas = self._demux.feed(chunk)
+            if not kept:
                 continue
-            data = bytes(buf[:usable])
-            del buf[:usable]
-            for i in range(0, usable, UDP_PAYLOAD):
-                try:
-                    self._sock.sendto(data[i:i + UDP_PAYLOAD], self._dest)
-                except OSError:
-                    pass  # nobody listening yet; Kodi catches up from the next PAT
-            if self.mode == "hdv":
-                self._write_ts(data)
+            self._send(kept)
+            if record:
+                with self._lock:
+                    if self._rec is not None:
+                        self._rec.feed(kept, gops, metas)
+                        self._check_rec()
 
-    def _pump_dv(self):
-        """Raw DV pipe -> .dv file, written in whole frames so files start cleanly."""
+    def _frames(self, stream):
+        """Whole raw DV frames from stream, resyncing on a frame header."""
         buf = bytearray()
-        frame = None
+        size = None
         while True:
-            chunk = self._dv.read(65536)
+            chunk = stream.read(65536) if not hasattr(stream, "read1") else stream.read1(65536)
             if not chunk:
-                break
+                return
             buf += chunk
-            if frame is None and len(buf) >= 4:
-                # DIF header block byte 3, bit 7 (DSF): 1 = 625/50, 0 = 525/60
-                frame = DV_FRAME_625 if buf[3] & 0x80 else DV_FRAME_525
-            if frame is None or len(buf) < frame:
-                continue
-            usable = len(buf) - len(buf) % frame
-            data = bytes(buf[:usable])
-            del buf[:usable]
-            self._write(data)
+            while True:
+                if size is None:
+                    at = buf.find(DV_HEADER)
+                    if at < 0 or len(buf) < at + 4:
+                        del buf[:max(0, len(buf) - 3)]
+                        break
+                    del buf[:at]
+                    size = tapemeta.dv_frame_size(buf)
+                if len(buf) < size:
+                    break
+                frame = bytes(buf[:size])
+                del buf[:size]
+                if not frame.startswith(DV_HEADER):
+                    size = None                  # lost sync: find the next header
+                    continue
+                yield frame
 
-    def _drain_stderr(self):
-        for line in self.proc.stderr:
-            line = line.decode(errors="replace").rstrip()
-            self._stderr = (self._stderr + [line])[-20:]
-            self.log("ffmpeg: " + line)
+    def _record_frame(self, frame):
+        with self._lock:
+            if self._rec is not None:
+                self._rec.feed_frame(frame)
+                self._check_rec()
+
+    def _check_rec(self):
+        """With the lock held, after feeding the recorder."""
+        self.clips = self._clip_base + self._rec.clips
+        if self._rec.error:
+            self.error = self._rec.error
+            self._finish(self._rec)
+            self._rec = None
 
     # --- recording -------------------------------------------------------
 
-    def _write_ts(self, data):
-        with self._lock:
-            recording = self._rec is not None
-            if recording and not self._rec_started:
-                off = self._gate.scan(data, find_start=True)
-                if off is None:
-                    return
-                self._rec_started = True
-                self.log("recording: GOP start found, writing")
-                data = self._gate.pat + self._gate.pmt + data[off:]
-            elif not self._gate.ready:
-                self._gate.scan(data, find_start=False)
-                return
-        if recording:
-            self._write(data)
-
-    def _write(self, data):
-        with self._lock:
-            if self._rec is None:
-                return
-            try:
-                self._rec.write(data)
-            except OSError as e:
-                self.error = f"recording write failed: {e}"
-                self.log(self.error)
-                self._close_rec()
-
-    def _close_rec(self):
-        rec, path = self._rec, self._rec_path
-        self._rec = None
-        self._rec_path = None
-        if rec is None:
-            return
-
+    def _close_async(self, f, path):
+        """Finalising an .mkv takes a moment; never hold up the live feed."""
         def finish():
             try:
-                rec.close()
+                f.close()
             except OSError:
                 pass
             self.log(f"recording closed: {path}")
+        t = threading.Thread(target=finish, daemon=True)
+        t.start()
+        self._closing.append(t)
 
-        if isinstance(rec, MkvRecorder):
-            # Finalising takes a moment; don't hold up the live feed for it.
-            t = threading.Thread(target=finish, daemon=True)
-            t.start()
-            self._closing.append(t)
-        else:
-            finish()
+    def _finish(self, rec):
+        if isinstance(rec, clips.HdvClipRecorder):
+            rec.close_file = self._close_async
+        rec.close()
 
     def start_recording(self, folder):
-        """Open a new file in folder; returns its path. Raises OSError on failure."""
-        ext = ".mkv" if self.mode == "hdv" else ".dv"
-        os.makedirs(folder, exist_ok=True)
-        base = os.path.join(folder, time.strftime("%Y-%m-%d_%H%M%S"))
-        path, n = base + ext, 1
-        while os.path.exists(path):
-            n += 1
-            path = f"{base}_{n}{ext}"
+        """Arm recording into folder: the file opens with the next clean start
+        (HDV: GOP start, DV: frame at normal speed). Raises OSError if the
+        folder can't be made."""
+        splitter = clips.ClipSplitter(self.date_gap_s) if self.split else None
         if self.mode == "hdv":
-            f = MkvRecorder(self.ffmpeg, path, self.log)
+            def sink(path, meta):
+                return MkvRecorder(self.ffmpeg, path, self.log, meta)
+            rec = clips.HdvClipRecorder(folder, self.log, splitter, sink, self._demux)
+            rec.close_file = self._close_async
         else:
-            f = open(path, "wb", buffering=1024 * 1024)
+            rec = clips.DvClipRecorder(folder, self.log, splitter, use_meta=self.dv_meta_trusted)
         with self._lock:
-            self._close_rec()
-            self._rec, self._rec_path = f, path
-            self._rec_started = False
-        self.log(f"recording to {path}")
-        return path
+            if self._rec is not None:
+                self._finish(self._rec)
+            self._clip_base = self.clips
+            self._rec = rec
 
     def stop_recording(self):
         with self._lock:
-            self._close_rec()
+            rec, self._rec = self._rec, None
+            if rec is not None:
+                self._finish(rec)
 
     @property
     def recording(self):
@@ -445,7 +402,7 @@ class Capture:
     # --- lifecycle -------------------------------------------------------
 
     def alive(self):
-        return self.proc.poll() is None
+        return all(p.poll() is None for _, p in self._procs)
 
     def stalled(self, seconds):
         ref = self.last_data
@@ -454,20 +411,34 @@ class Capture:
     def stderr_tail(self):
         return list(self._stderr)
 
+    def _stop_procs(self, timeout):
+        """SIGINT the receiver, then end the rest. False if anything was killed."""
+        clean = True
+        for i, (name, p) in enumerate(self._procs):
+            if p.poll() is not None:
+                continue
+            if i == 0:
+                p.send_signal(signal.SIGINT)
+            elif p.stdin:
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self.log(f"{name} did not exit; killing")
+                p.kill()
+                p.wait()
+                if i == 0:
+                    clean = False
+        return clean
+
     def stop(self, timeout=3):
-        """Stop ffmpeg. Returns False if it had to be killed: the camera's
+        """Stop the receiver. Returns False if it had to be killed: the camera's
         isochronous connection may then be left open, so the caller should
         reset the bus before reconnecting."""
-        clean = True
-        if self.alive():
-            self.proc.send_signal(signal.SIGINT)
-            try:
-                self.proc.wait(timeout)
-            except subprocess.TimeoutExpired:
-                self.log("ffmpeg did not exit on SIGINT; killing")
-                self.proc.kill()
-                self.proc.wait()
-                clean = False
+        clean = self._stop_procs(timeout)
         for t in self._threads:
             t.join(2)
         self.stop_recording()
@@ -477,12 +448,145 @@ class Capture:
         return clean
 
 
+class FfmpegCapture(Capture):
+    name = "ffmpeg"
+    dv_meta_trusted = False       # its dv muxer rewrites the packs (dates of 2070)
+
+    def __init__(self, ffmpeg, mode, port, guid="", log=print, input_args=None, **kw):
+        super().__init__(ffmpeg, mode, port, log, **kw)
+        if input_args is None:
+            input_args = ["-f", "iec61883", "-dvtype", mode]
+            if guid:
+                input_args += ["-dvguid", guid]
+            input_args += ["-i", "auto"]
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning"] + input_args
+        if mode == "hdv":
+            cmd += ["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-f", "mpegts", "pipe:1"]
+            p = self._spawn("ffmpeg", cmd, stdin=subprocess.DEVNULL)
+            self._thread(self._pump_ts, p.stdout, True)
+        else:
+            dv_read, dv_write = os.pipe()
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "dv", f"pipe:{dv_write}",
+                    "-map", "0:v:0", "-map", "0:a:0?"] + DV_TRANSCODE + ["pipe:1"]
+            p = self._spawn("ffmpeg", cmd, stdin=subprocess.DEVNULL, pass_fds=(dv_write,))
+            os.close(dv_write)
+            self._thread(self._pump_ts, p.stdout, False)
+            self._thread(self._pump_dv, os.fdopen(dv_read, "rb", buffering=0))
+
+    def _pump_dv(self, stream):
+        for frame in self._frames(stream):
+            self._record_frame(frame)
+
+
+class DvgrabCapture(Capture):
+    """dvgrab -noavc: never touches the tape transport; keeps the FireWire
+    connection through pauses (it just waits) and re-makes it after a bus
+    reset. Caveat: stopped before any data arrives, it resets the bus itself
+    (HDV), which is harmless."""
+
+    name = "dvgrab"
+    QUEUE_FRAMES = 25                 # DV frames buffered for the transcoder
+
+    def __init__(self, ffmpeg, mode, port, guid="", log=print, dvgrab="dvgrab",
+                 receiver_cmd=None, **kw):
+        super().__init__(ffmpeg, mode, port, log, **kw)
+        if receiver_cmd is None:
+            receiver_cmd = [dvgrab, "-noavc", "-format", "hdv" if mode == "hdv" else "raw"]
+            if guid:
+                receiver_cmd += ["-guid", guid]
+            receiver_cmd += ["-"]
+        p = self._spawn("dvgrab", receiver_cmd, stdin=subprocess.DEVNULL)
+        if mode == "hdv":
+            self._thread(self._pump_ts, p.stdout, True)
+        else:
+            cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "warning",
+                   "-f", "dv", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a:0?"] \
+                + DV_TRANSCODE + ["pipe:1"]
+            t = self._spawn("transcode", cmd, stdin=subprocess.PIPE)
+            self._q = queue.Queue(self.QUEUE_FRAMES)
+            self._thread(self._pump_ts, t.stdout, False)
+            self._thread(self._feed_transcoder, t.stdin)
+            self._thread(self._pump_dv, p.stdout)
+
+    def _pump_dv(self, stream):
+        """dvgrab must be read promptly: it drops frames it can't write within
+        20 ms. So frames go to the transcoder through a queue, dropped if full."""
+        for frame in self._frames(stream):
+            self.last_data = time.monotonic()
+            self._record_frame(frame)
+            try:
+                self._q.put_nowait(frame)
+            except queue.Full:
+                pass
+        self._q.put(None)
+
+    def _feed_transcoder(self, stdin):
+        while True:
+            frame = self._q.get()
+            if frame is None:
+                break
+            try:
+                stdin.write(frame)
+            except OSError:
+                break
+        try:
+            stdin.close()
+        except OSError:
+            pass
+
+
+class Receivers:
+    """Makes the capture for a mode. setting: "auto" (dvgrab if installed),
+    "dvgrab" or "ffmpeg". In auto, if two dvgrab captures running ended without
+    receiving anything (exited with an error, or were given up on by the
+    supervisor), ffmpeg is used for the rest of the session. A dvgrab that waits
+    through a stopped tape isn't ended, so it doesn't count."""
+
+    MAX_DVGRAB_FAILURES = 2
+
+    def __init__(self, ffmpeg, port, guid="", log=print, setting="auto", dvgrab=None,
+                 split=True, date_gap_s=None, make_dvgrab=None, make_ffmpeg=None):
+        self.log = log
+        self.setting = setting
+        self.dvgrab = dvgrab or shutil.which("dvgrab")
+        kw = dict(split=split, date_gap_s=date_gap_s)
+        self.make_dvgrab = make_dvgrab or (lambda mode: DvgrabCapture(
+            ffmpeg, mode, port, guid, log, dvgrab=self.dvgrab, **kw))
+        self.make_ffmpeg = make_ffmpeg or (lambda mode: FfmpegCapture(
+            ffmpeg, mode, port, guid, log, **kw))
+        self.failures = 0
+        self.last = None
+        self.last_was_dvgrab = False
+
+    def use_dvgrab(self):
+        if self.setting == "ffmpeg" or not self.dvgrab:
+            return False
+        return self.setting == "dvgrab" or self.failures < self.MAX_DVGRAB_FAILURES
+
+    def __call__(self, mode):
+        last = self.last
+        if last is not None and self.last_was_dvgrab:
+            if last.last_data is None:
+                self.failures += 1
+                if self.setting == "auto" and self.failures == self.MAX_DVGRAB_FAILURES:
+                    self.log("dvgrab received nothing twice; using ffmpeg (no clip splitting)")
+            else:
+                self.failures = 0
+        self.last_was_dvgrab = self.use_dvgrab()
+        self.last = (self.make_dvgrab if self.last_was_dvgrab else self.make_ffmpeg)(mode)
+        return self.last
+
+
 if __name__ == "__main__":
-    # Offline test: python3 capture.py hdv|dv INPUT_FILE PORT REC_FOLDER SECONDS
-    mode, src, port, folder, secs = sys.argv[1:6]
-    cap = Capture("ffmpeg", mode, int(port), input_args=["-re", "-i", src])
-    time.sleep(1)
-    print("recording:", cap.start_recording(folder))
+    # Offline: python3 capture.py ffmpeg|cat hdv|dv INPUT_FILE PORT REC_FOLDER SECONDS
+    #   ffmpeg: replays the file through ffmpeg (-re), like the 0.3 receiver
+    #   cat:    pipes the raw file in as dvgrab would (no pacing)
+    kind, mode, src, port, folder, secs = sys.argv[1:7]
+    if kind == "ffmpeg":
+        cap = FfmpegCapture("ffmpeg", mode, int(port), input_args=["-re", "-i", src])
+    else:
+        cap = DvgrabCapture("ffmpeg", mode, int(port), receiver_cmd=["cat", src])
+    cap.start_recording(folder)
     time.sleep(float(secs))
     cap.stop_recording()
-    print("alive:", cap.alive(), "clean stop:", cap.stop())
+    print("alive:", cap.alive(), "clean stop:", cap.stop(), "clips:", cap.clips)

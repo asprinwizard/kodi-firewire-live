@@ -105,11 +105,12 @@ class Capture:
     (ffmpeg ignores SIGINT while blocked and is killed)."""
 
     def __init__(self, w, mode, data_after=0.5, dies_at=None, rec_fails=False,
-                 exits_when_stopped=False, match_mode=True):
+                 exits_when_stopped=False, match_mode=True, scenes_at=()):
         self.w, self.mode = w, mode
         self.t0 = w.t
         self.data_after, self.dies_at, self.rec_fails = data_after, dies_at, rec_fails
         self.exits_when_stopped, self.match_mode = exits_when_stopped, match_mode
+        self.scenes_at = scenes_at       # tape times where a new scene starts
         self.recording = False
         self.error = None
         self.stopped = False
@@ -143,15 +144,25 @@ class Capture:
     def stderr_tail(self):
         return ["fake ffmpeg message"]
 
+    @property
+    def clips(self):
+        """Files started: 1 once recording, +1 per scene passed while recording."""
+        if not self.recording:
+            return self._clips
+        return self._clips + sum(1 for t in self.scenes_at if self._rec_t0 < t <= self.w.t)
+
     def start_recording(self, folder):
         if self.rec_fails:
             raise OSError("read-only file system")
         self.recording = True
+        self._rec_t0 = self.w.t
+        self._clips = getattr(self, "_clips", 0) + 1
         self.w.ev("cap.rec_start", self.mode)
         return folder + "/x"
 
     def stop_recording(self):
         if self.recording:
+            self._clips = self.clips
             self.w.ev("cap.rec_stop", self.mode)
         self.recording = False
 
@@ -164,8 +175,9 @@ class Capture:
 
 
 class Player:
-    def __init__(self, w, starts_after=1.0, ends_at=None):
-        self.w, self.starts_after, self.ends_at = w, starts_after, ends_at
+    def __init__(self, w, starts_after=1.0, ends_at=None, lag=lambda t: 0.0):
+        """lag(t): extra delay Kodi has built up by time t (its clock falls behind)."""
+        self.w, self.starts_after, self.ends_at, self.lag = w, starts_after, ends_at, lag
         self.user_stopped = False
         self.expect_stop = False
         self.started = None
@@ -187,6 +199,11 @@ class Player:
                 and self.w.t >= self.started + self.starts_after:
             self.opened = self.started
         return self.is_playing() and self.opened == self.started
+
+    def position(self):
+        if not self.is_playing_video():
+            return None
+        return self.w.t - self.started - self.lag(self.w.t)
 
     def stop_quietly(self):
         self.expect_stop = True
@@ -338,7 +355,7 @@ class TestSupervisor(unittest.TestCase):
         s = make(w, capture=factory)
         w.at(25, press(s, sv.ACTION_STOP))
         s.run()
-        self.assertTrue(any(m.startswith("ffmpeg exited") for m in s.logs))
+        self.assertTrue(any(m.startswith("receiver exited") for m in s.logs))
         self.assertEqual(len(caps), 2)
         self.assertNotIn("bus.reset", w.names())
 
@@ -465,6 +482,28 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(n.count("cap.start"), 1, "capture kept")
         self.assertFalse(any("did not start" in m for m in s.logs), s.logs)
         self.assertEqual(n.count("player.play"), 2, "playback restarted on resume")
+
+    def test_latency_drift_is_logged(self):
+        # Kodi's clock falls 2 s behind between t=20 and t=40.
+        lag = lambda t: min(max(t - 20, 0), 20) / 10
+        w = World()
+        s = make(w, player=Player(w, lag=lag))
+        w.at(15, lambda: self.assertAlmostEqual(s.drift, 0, delta=0.05))
+        w.at(50, lambda: self.assertAlmostEqual(s.drift, 2, delta=0.05))
+        w.at(51, press(s, sv.ACTION_STOP))
+        s.run()
+        drift_logs = [m for m in s.logs if m.startswith("latency drift")]
+        self.assertGreaterEqual(len(drift_logs), 4, s.logs)
+        self.assertEqual(drift_logs[-1], "latency drift: +2.00 s")
+
+    def test_latency_drift_baseline_resets_on_playback_restart(self):
+        lag = lambda t: min(max(t - 5, 0), 10) / 10      # 1 s behind by t=15
+        w = World(transport=timeline((0, PLAY), (20, PAUSE), (30, PLAY)))
+        s = make(w, player=Player(w, lag=lambda t: lag(t) if t < 20 else 0.0))
+        w.at(19, lambda: self.assertAlmostEqual(s.drift, 1, delta=0.1))
+        w.at(45, lambda: self.assertAlmostEqual(s.drift, 0, delta=0.05))
+        w.at(46, press(s, sv.ACTION_STOP))
+        s.run()
 
     def test_stopped_tape_waits_without_faults(self):
         w = World(transport=timeline((0, STOP), (120, PLAY)))
@@ -603,6 +642,16 @@ class TestSupervisor(unittest.TestCase):
         self.assertEqual(n.count("cap.rec_start"), 2)
         rec_stops = [e[0] for e in w.events if e[1] == "cap.rec_stop"]
         self.assertTrue(any(20 <= t < 22 for t in rec_stops))
+
+    def test_scene_split_restarts_the_clip_counter(self):
+        w = World()
+        s = make(w, capture=lambda w_, m: Capture(w_, m, scenes_at=(20,)))
+        w.at(5, press(s, sv.ACTION_RECORD))
+        w.at(19, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 14, delta=1))
+        w.at(25, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 5, delta=1))
+        w.at(26, press(s, sv.ACTION_STOP))
+        s.run()
+        self.assertEqual(w.names().count("cap.rec_start"), 1, "the capture splits by itself")
 
     def test_session_counter_counts_from_record_press(self):
         w = World(transport=timeline((0, STOP), (20, PLAY)))

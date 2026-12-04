@@ -26,7 +26,7 @@ ADDON_PATH = xbmcvfs.translatePath(ADDON.getAddonInfo("path"))
 MEDIA = os.path.join(ADDON_PATH, "resources", "media")
 sys.path.insert(0, os.path.join(ADDON_PATH, "resources", "lib"))
 
-from capture import Capture  # noqa: E402
+from capture import Receivers  # noqa: E402
 from firewire import Bus, FireWireError  # noqa: E402
 from supervisor import Config, Supervisor  # noqa: E402
 
@@ -168,6 +168,12 @@ class Player(xbmc.Player):
     def is_playing_video(self):
         return self.isPlayingVideo()
 
+    def position(self):
+        try:
+            return self.getTime()
+        except RuntimeError:          # not playing
+            return None
+
     def stop_quietly(self):
         self.expect_stop = True
         if self.isPlaying():
@@ -217,9 +223,14 @@ def main():
         notify(str(e))
         return
     overlay = Overlay()
+    receivers = Receivers(
+        ffmpeg, cfg.port, cfg.guid, log,
+        setting=("auto", "dvgrab", "ffmpeg")[ADDON.getSettingInt("receiver")],
+        split=ADDON.getSettingBool("split_scenes"),
+    )
     sup = Supervisor(
         cfg, Clock(monitor), bus,
-        make_capture=lambda mode: Capture(ffmpeg, mode, cfg.port, cfg.guid, log),
+        make_capture=receivers,
         player=Player(monitor), screen=overlay, refresh=RefreshRateLock(),
         log=log, notify=notify, fatal_errors=(FireWireError,),
     )

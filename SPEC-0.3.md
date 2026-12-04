@@ -339,6 +339,65 @@ Built on the T1 results:
 - Tests: 29 supervisor tests including T1 timelines, mutation-checked.
 - Recording also gained (0.2.2) `TimestampFixer`: closes PTS/PCR jumps (JVC 720p,
   dropouts) with one shared offset per jump, so A/V sync is kept.
+- 0.3.3: `latency drift` logged every 10 s while live (Kodi's playback clock vs the
+  wall clock since the picture appeared). Measurement only; the drift-restart lever
+  waits for T3.
+
+### 0.4 implementation notes (2026-12-04, built ahead of T2/T5/T6)
+
+The user deferred all hardware tests to the end, so 0.4 is built from dvgrab 3.5's
+source and checked offline. What the source says about dvgrab as our receiver (T6):
+- `dvgrab -noavc -format hdv|raw [-guid HEX] -` writes every complete frame to stdout
+  (HDV: raw TS; DV: DIF frames, including paused/trick-play frames). It drops a frame
+  if stdout isn't writable within 20 ms, so the add-on reads it in its own thread.
+- `-noavc` matters: without it dvgrab stops and rewinds the tape at start. It still
+  discovers the camera and makes the CMP connection (when no `-guid`, via its AV/C
+  scan; the connection is made whenever it knows the GUID).
+- It doesn't exit when data stops (no AV/C: no end-of-tape check). So the capture
+  survives pauses and stops, unlike ffmpeg. It re-makes the connection after a bus
+  reset and exits if the channel changes.
+- Stopped (SIGINT) before any data in HDV mode, it resets the bus itself. Harmless.
+- DV/HDV is fixed at start, so a format switch still restarts it (as with ffmpeg).
+
+Design as built:
+- `tapemeta.py`: DV packs (SSYB/VAUX 0x13, 0x62/0x63; AAUX 0x51 REC ST and speed) and
+  Sony A1 (bits 298-394 after the pointer field, MSB-first) to `Meta(timecode,
+  recorded, new_recording, normal_speed)`.
+- `clips.py`: `ClipSplitter` (scene flag rising edge; timecode jump > 1 s or backwards;
+  optional date gap; nothing off-speed). `HdvDemux` does one pass per chunk: strips
+  A0/A1 PIDs (Kodi and the MKV writer get video/audio only), finds GOP starts, and
+  places each A1 packet in the stream. `HdvClipRecorder` holds one GOP (~0.5 s) so a
+  flag seen anywhere in a GOP starts the file at that GOP; each file begins PAT+PMT+GOP.
+  `DvClipRecorder` splits per frame and doesn't write off-speed frames.
+- `capture.py`: `Capture` base (UDP, recording, stop) with `DvgrabCapture` (DV goes
+  through a queue to an ffmpeg transcoder for Kodi) and `FfmpegCapture`. `Receivers`
+  picks dvgrab if installed (setting Automatic/dvgrab/ffmpeg) and falls back to
+  ffmpeg after two dvgrab sessions in a row that received nothing (exited, or given up on).
+- Files are named from the clip's recording date; `.mkv` tags `DATE_RECORDED` and
+  `TIMECODE`. The supervisor restarts the per-clip counter when the capture starts a
+  new file.
+- **Finding:** ffmpeg's dv muxer rewrites the DV packs: a real 0.2 `.dv` recording has
+  timecode from 0 and a recording date of 2070-01-01. So with the ffmpeg receiver DV
+  isn't split or date-named (`dv_meta_trusted = False`); `.dv` from dvgrab is the
+  tape's own data.
+- Checked on the box with real video: an HDV `.m2t` with A1 data added by
+  `tools/fake_scenes.py` (scenes at GOPs 10 and 22) recorded through
+  `DvgrabCapture` (`cat` as receiver) → 3 `.mkv` files named from the injected dates,
+  4.4 + 5.8 + 6.9 s = the whole input, each starting on an I-frame, decoding with no
+  errors, tags present.
+- Tests: 69 (clips/tapemeta on synthetic frames and packets, capture with `cat` and a
+  fake ffmpeg as subprocesses, receiver fallback, supervisor clip counter),
+  mutation-checked.
+
+Still to confirm on hardware (§7 of tests/HARDWARE-TESTS.md):
+- T6: dvgrab receives on the VT6315 with `-noavc`, through pause/stop/bus reset.
+- T2: the A1 offsets on the Sony, and **whether a scene's first A1 packet arrives
+  before or after its first sequence header** (we attribute an A1 packet to the GOP it
+  arrives in; if it comes just before, splits land one GOP early). JVC 720p: no A1
+  expected, so timecode only from the GOP header (not parsed yet) and no splitting.
+- T5 (DV): REC ST and dates on real DV tapes via dvgrab.
+- Not yet: `.srt` sidecar, pre-roll, DVCAM/DVCPRO25 labels, a recording-date-gap
+  setting (the splitter supports it; no setting yet).
 
 ## Not in scope
 

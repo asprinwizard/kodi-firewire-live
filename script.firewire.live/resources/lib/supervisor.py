@@ -16,7 +16,8 @@ Interfaces it expects (duck-typed):
                                         recording, start_recording(folder),
                                         stop_recording(), error
   player.play(url), player.stop_quietly(), player.is_playing(),
-  player.is_playing_video(), player.user_stopped, player.expect_stop
+  player.is_playing_video(), player.position() -> s|None,
+  player.user_stopped, player.expect_stop
   screen.show(), screen.close(), screen.set_status(text|None),
   screen.set_recording(state, elapsed)  state None|"armed"|"rec"; elapsed s|None
   refresh.engage(), refresh.release()
@@ -64,6 +65,8 @@ POLL_LIVE_S = 1.0          # ... and while there is
 BACKOFF_S = (0, 10, 30, 60)    # delay before retry after the Nth consecutive fault
 RESET_MIN_INTERVAL_S = 300     # after the first fault, at most one bus reset per 5 min
 EXIT_RETRY_S = 1
+DRIFT_SETTLE_S = 3         # let Kodi's start-up buffering settle before the baseline
+DRIFT_LOG_S = 10           # how often to log the latency drift
 
 
 def classify(st):
@@ -132,6 +135,7 @@ class Supervisor:
         self.rec_pressed = None      # when Record was pressed
         self.clip_started = None     # when the current file started
         self.clip_footage = 0.0      # seconds of footage written to it
+        self.clips_seen = None       # cap.clips when the current file started
         self.rec_tick = None         # last handle_record() time
         # capture
         self.cap = None
@@ -148,6 +152,11 @@ class Supervisor:
         self.faults = 0
         self.next_try = 0.0
         self.last_reset = None
+        # latency drift (F2): how far Kodi's playback clock has fallen behind the
+        # wall clock since the picture appeared = latency added since then
+        self.drift_base = None
+        self.drift_logged = None
+        self.drift = None
 
     # --- input -------------------------------------------------------------
 
@@ -230,12 +239,17 @@ class Supervisor:
                     self.cap.start_recording(self.cfg.rec_folder)
                     self.clip_started = now
                     self.clip_footage = 0.0
+                    self.clips_seen = self.cap.clips
                 except OSError as e:
                     self.log(f"cannot record: {e}", error=True)
                     self.notify(f"Cannot record to {self.cfg.rec_folder}")
                     self.recording, self.rec_pressed = False, None
         if self.clip_started is not None and not (self.cap and self.cap.recording):
             self.clip_started = None          # file closed underneath us (restart)
+        if self.clip_started is not None and self.cap.clips != self.clips_seen:
+            # The capture started a new file by itself (scene change): new clip.
+            self.clips_seen = self.cap.clips
+            self.clip_started, self.clip_footage = now, 0.0
         # Count only footage actually written: with "continue the same file" a
         # pause leaves no gap in the file, so it mustn't run the counter either.
         writing = self.clip_started is not None and self.footage()
@@ -325,6 +339,7 @@ class Supervisor:
     def play(self):
         self.player.expect_stop = False
         self.player.play(f"udp://@127.0.0.1:{self.cfg.port}")
+        self.drift_base = self.drift = None
         self.set_phase("opening")
 
     def _tape_halted(self):
@@ -350,14 +365,14 @@ class Supervisor:
         now = self.clock.now()
 
         if not self.cap.alive():
-            # e.g. the tape stopped: ffmpeg exits by itself. Not a fault: start a
+            # e.g. the tape stopped: ffmpeg exits by itself (dvgrab waits). Not a fault: start a
             # new capture straight away, which waits for the tape to play.
             tail = self.cap.stderr_tail()
             short_lived = now - self.phase_since < 2 and self.phase == "waiting"
-            self.teardown(why="ffmpeg exited: " + " | ".join(tail[-3:]))
+            self.teardown(why="receiver exited: " + " | ".join(tail[-3:]))
             self.next_try = now + EXIT_RETRY_S
             if short_lived and tail:
-                self.screen.set_status(f"ffmpeg error: {tail[-1][:90]}  (see {self.cfg.log_file})")
+                self.screen.set_status(f"Receiver error: {tail[-1][:90]}  (see {self.cfg.log_file})")
                 self.next_try = now + 4
             return
 
@@ -409,6 +424,23 @@ class Supervisor:
         if not self.player.is_playing():
             self.log("Kodi stopped playing; restarting playback")
             self.play()
+            return
+        self._measure_drift(now)
+
+    def _measure_drift(self, now):
+        if now - self.phase_since < DRIFT_SETTLE_S:
+            return
+        pos = self.player.position()
+        if pos is None:
+            return
+        if self.drift_base is None:
+            self.drift_base, self.drift_logged = (now, pos), now
+            return
+        t0, p0 = self.drift_base
+        self.drift = (now - t0) - (pos - p0)
+        if now - self.drift_logged >= DRIFT_LOG_S:
+            self.drift_logged = now
+            self.log(f"latency drift: {self.drift:+.2f} s")
 
     def run(self):
         self.log("start")

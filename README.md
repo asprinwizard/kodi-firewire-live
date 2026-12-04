@@ -7,8 +7,8 @@ FireWire-to-HDMI converter for cameras that have no HDMI, e.g. to feed an HDMI c
 device.
 
 ```
-HDV/DV camera ──FireWire──▶ ffmpeg (iec61883) ──MPEG-TS over local UDP──▶ Kodi player ──HDMI──▶ TV / capture
-                                    └──▶ recording (.mkv for HDV, .dv for DV)
+HDV/DV camera ──FireWire──▶ dvgrab (or ffmpeg) ──MPEG-TS over local UDP──▶ Kodi player ──HDMI──▶ TV / capture
+                                    └──▶ recording, a file per scene (.mkv for HDV, .dv for DV)
 ```
 
 - **HDV** is stream-copied: no re-encode, no quality loss, almost no CPU.
@@ -17,6 +17,8 @@ HDV/DV camera ──FireWire──▶ ffmpeg (iec61883) ──MPEG-TS over local
   between the two.
 - The screen stays clean: no Kodi menus or OSD on top of the picture, only a red dot and
   counter while recording.
+- Recordings are split into a file per scene, named from when the scene was recorded
+  (needs `dvgrab`).
 
 See [SPEC.md](SPEC.md) for the design.
 
@@ -28,6 +30,9 @@ See [SPEC.md](SPEC.md) for the design.
 - `ffmpeg` built with `--enable-libiec61883`. Check with `ffmpeg -devices | grep iec61883`.
   Debian 13's packaged ffmpeg has it.
 - `libraw1394` and `libavc1394` (pulled in by ffmpeg's iec61883 support)
+- `dvgrab` (Debian package `dvgrab`), recommended: it passes the tape's own data through,
+  which scene splitting and recording dates need. Without it the add-on uses ffmpeg to
+  receive, as before 0.4.
 
 ## Install
 
@@ -107,7 +112,17 @@ exit. It's also restored on the next run if Kodi crashed mid-session.
 
 ### Recordings
 
-Files are named by date and time, e.g. `2026-12-01_214146.mkv`, in `/srv/firewire-live`.
+Recordings go to `/srv/firewire-live`, **a file per scene**: a new file starts where the tape
+shows a new recording, from the camera's scene marker or a jump in the tape's timecode
+(the same rules as `dvgrab -autosplit`). Fast-forward, rewind and pause never split a file.
+Each file is named from the date and time its scene was recorded, e.g.
+`2007-06-14_101503.mkv`, with `_2`, `_3` added if two scenes share a second. If the tape
+has no recording date, the file is named by the current time. HDV `.mkv` files also carry
+the recording date and the start timecode as tags (`DATE_RECORDED`, `TIMECODE`).
+
+Scene splitting and recording dates need the dvgrab receiver (see *Requirements*). With the
+ffmpeg receiver, HDV and DV recordings are one file per Record press, named by the
+current time: ffmpeg drops HDV's scene data and rewrites DV's.
 
 Recording only writes while there's footage: the tape playing, or the camera live in
 camera mode. Pausing the tape closes the file, and playing again starts a new one (see
@@ -117,7 +132,7 @@ produce, are closed up as the file is written, so playback doesn't freeze.
 | Source | File | Contents |
 |---|---|---|
 | HDV | `.mkv` | The camera's MPEG-2 video and MPEG audio, bit-for-bit (stream copy). Starts on a GOP boundary. |
-| DV | `.dv` | Raw DV frames exactly as on tape |
+| DV | `.dv` | Raw DV frames exactly as on tape (with dvgrab: including the tape's timecode and dates) |
 
 HDV goes into MKV rather than `.m2t` because Kodi knows an MKV's frame rate up front. It
 then switches the display refresh rate *before* playback starts. With `.m2t`, Kodi only
@@ -141,8 +156,10 @@ ffmpeg -i 2026-12-01_214146.mkv -map 0 -c copy -f mpegts 2026-12-01_214146.m2t
 | Recording | Recording folder | `/srv/firewire-live` | Must be writable by the Kodi user |
 | Recording | Wait for footage | on | Record only while the tape plays or the camera is live. Off: also record the still frames some DV cameras send while paused. |
 | Recording | When the tape pauses | Close the file | Or *Continue the same file*: the ring shows and the counter freezes while paused, as nothing is written |
+| Recording | Split recordings at scene changes | on | A file per scene, named from its recording date (dvgrab receiver) |
 | Recording | Counter shows | Time in this clip | Footage written to the current file (matches its length). Or *Time since Record was pressed* (clock time) |
-| Advanced | Loopback UDP port | 12345 | Local port between ffmpeg and Kodi |
+| Advanced | Receiver | Automatic | *Automatic* uses dvgrab if it's installed, and falls back to ffmpeg if dvgrab fails twice in a row. Or force *dvgrab* or *ffmpeg*. |
+| Advanced | Loopback UDP port | 12345 | Local port between the add-on and Kodi |
 | Advanced | ffmpeg path | `/usr/bin/ffmpeg` | |
 | Advanced | Camera GUID | blank | Blank uses the first camera found. Set it if several are daisy-chained. |
 
@@ -158,7 +175,8 @@ log (`~kodi/.kodi/temp/kodi.log`) has the same lines.
 | Connect a FireWire camera | No camera found on the bus. Check the cable and camera power, and put it in play mode. |
 | Tape paused / Tape stopped / No tape | Normal: press play on the camera. |
 | Waiting for HDV/DV signal… | The camera says it's playing (or can't say) but nothing arrives. After 8 s the add-on restarts the capture and resets the FireWire bus. Retries then slow down to once a minute, with at most one bus reset every 5 minutes. |
-| ffmpeg error: … | See the log. *Permission denied* means the udev rule (install step 1) is missing. |
+| Recordings not split, or named by the current time | The log's first lines show which receiver ran (`dvgrab:` or `ffmpeg:`). Install dvgrab, or check the log for why it failed. Tapes without a recording date (some JVC HDV) are named by the current time. |
+| Receiver error: … | See the log. *Permission denied* means the udev rule (install step 1) is missing. |
 | Notification: cannot open FireWire port | Same: install the udev rule and check the Kodi user is in `video`. |
 | Notification: Cannot record to … | Create the recordings folder (install step 2), or fix its permissions. |
 
@@ -180,14 +198,21 @@ kodi-send --action="PlayMedia(udp://@127.0.0.1:12345)"
 - `script.firewire.live/resources/lib/supervisor.py`: the session state machine (connect,
   detect HDV/DV, play, watch, restart, record, bus reset). No Kodi imports; everything
   is injected.
-- `tests/`: supervisor tests with fakes and a virtual clock, no Kodi or hardware needed:
-  `python3 -m unittest discover -s tests -v`
+- `tests/`: no Kodi or hardware needed: `python3 -m unittest discover -s tests -v`.
+  Supervisor tests use fakes and a virtual clock; capture tests run `cat` and a fake
+  ffmpeg as subprocesses.
 - `script.firewire.live/resources/lib/firewire.py`: camera discovery, HDV/DV query (AV/C)
   and bus reset via `libraw1394`/`libavc1394` (ctypes). No Kodi imports: run
   `python3 firewire.py` to see the camera and its mode, or `python3 firewire.py reset`.
-- `script.firewire.live/resources/lib/capture.py`: ffmpeg process, UDP feed and
-  recording. No Kodi imports: `python3 capture.py hdv|dv FILE PORT FOLDER SECONDS` replays
-  a file as if it came from a camera and records part of it.
+- `script.firewire.live/resources/lib/capture.py`: the receivers (dvgrab, ffmpeg), UDP
+  feed and recording. No Kodi imports: `python3 capture.py ffmpeg|cat hdv|dv FILE PORT
+  FOLDER SECONDS` replays a file as if it came from a camera and records it (`cat` stands
+  in for dvgrab).
+- `script.firewire.live/resources/lib/clips.py`, `tapemeta.py`: clip splitting and the
+  tape's metadata (timecode, recording date, scene starts). `python3 clips.py FILE`
+  lists the scenes in a raw `.dv` or `.m2t`.
+- `tools/fake_scenes.py`: adds HDV scene metadata to a recording that has none, for
+  testing splitting on real video.
 - `build.sh`: packages `dist/script.firewire.live-<version>.zip`
 - `tools/make_icon.py`, `tools/make_media.py`: draw the icon and overlay graphics with
   Pillow

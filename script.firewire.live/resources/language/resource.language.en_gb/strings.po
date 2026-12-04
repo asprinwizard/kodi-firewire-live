@@ -90,3 +90,31 @@ msgstr ""
 msgctxt "#30022"
 msgid "Close the file and start a new one when the tape plays again, or keep writing to the same file."
 msgstr ""
+
+msgctxt "#30023"
+msgid "Split recordings at scene changes"
+msgstr ""
+
+msgctxt "#30024"
+msgid "Start a new file where the tape shows a new recording (the camera's scene marker or a timecode jump). Files are named from the date and time the scene was recorded. Needs the dvgrab receiver for HDV."
+msgstr ""
+
+msgctxt "#30025"
+msgid "Receiver"
+msgstr ""
+
+msgctxt "#30026"
+msgid "Automatic (dvgrab if installed)"
+msgstr ""
+
+msgctxt "#30027"
+msgid "dvgrab"
+msgstr ""
+
+msgctxt "#30028"
+msgid "ffmpeg"
+msgstr ""
+
+msgctxt "#30029"
+msgid "dvgrab passes the tape's own data through, which scene splitting and recording dates need. ffmpeg is the receiver from earlier versions; Automatic falls back to it if dvgrab fails."
+msgstr ""

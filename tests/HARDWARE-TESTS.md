@@ -135,6 +135,30 @@ Install 0.3.0, then **restart Kodi** (it caches add-on text, see README).
 
 Claude checks `/tmp/firewire-live.log` (`camera: …` lines, no resets) and the files.
 
+## 7. 0.4 checks (dvgrab receiver, clip splitting)
+
+Install 0.4.x and restart Kodi. dvgrab is already installed on media08. Most of this
+replaces T2/T6 in §3: the add-on now does what those raw captures were for.
+
+**First, without the add-on (T6, Claude runs it):** HDV tape playing.
+`timeout 10 dvgrab -noavc -format hdv - > /tmp/t6.m2t`: does it receive? Then
+`python3 clips.py /tmp/t6.m2t` shows the A1 data (timecode, date). Repeat with a
+pause and a play in the 10 s.
+
+| # | You do | Expected |
+|---|---|---|
+| 7.1 | HDV tape playing, start FireWire Live | Picture as before. Log: `dvgrab: …` (not `ffmpeg: …`) |
+| 7.2 | Pause 20 s, Play; Stop 30 s, Play | As 6.2/6.3, and the log shows **no** new `dvgrab:` start: the same dvgrab runs through |
+| 7.3 | Cue to ~10 s before a scene change, press ●, Play through 2 scene changes, Stop, exit | 3 files named from the scenes' recording dates (not today's), counter restarts at each scene. Claude checks where each file starts (T2: scene's first frame, not a GOP early/late), and the tags |
+| 7.4 | Same with FF/REW while recording | No extra files from winding |
+| 7.5 | DV tape (T5): as 7.3 | `.dv` files per scene, dated; picture as before. Paused DV still frame shows but isn't recorded |
+| 7.6 | DV↔HDV tape, recording | Format switch as 1.5; new file at the switch |
+| 7.7 | JVC 720p tape, recording through a scene change | Plays and records. Splitting: unknown (no Sony A1 data expected). Claude checks what it sends |
+| 7.8 | Settings → Advanced → Receiver: ffmpeg; repeat 7.1 | Works as 0.3 (one file, named by current time) |
+
+Claude checks `/tmp/firewire-live.log` (`recording to … (scene start)` lines) and the files
+(`ffprobe` start frame, duration, tags).
+
 ## After the session
 
 Claude writes the results into SPEC-0.3.md (T1–T3, T5, T6), updates the plan if anything
