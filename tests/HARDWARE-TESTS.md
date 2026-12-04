@@ -129,7 +129,7 @@ Install 0.3.0, then **restart Kodi** (it caches add-on text, see README).
 | 6.5 | Tape stopped: press **● Record** | Hollow ring + `--:--:--`; no file yet |
 | 6.6 | Press **Play** | Red dot, counter from 00:00:00; a file appears |
 | 6.7 | Pause ~10 s, Play | Ring while paused (file closed), then a **second** file and the counter restarts |
-| 6.8 | Settings: "When the tape pauses" → Continue the same file; repeat 6.7 | One file across the pause, and it plays back without a freeze |
+| 6.8 | Settings: "When the tape pauses" → Continue the same file; repeat 6.7 | Ring and frozen counter while paused; counter carries on from there on Play. One file across the pause, its length matches the counter, and it plays back without a freeze |
 | 6.9 | Camera mode with a tape in standby | Live picture (camera reports RECORD pause) |
 | 6.10 | Exit | Back to Kodi, refresh setting restored |
 

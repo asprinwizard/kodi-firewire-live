@@ -332,6 +332,8 @@ Built on the T1 results:
 - F4: Record arms when there's no footage; writes while data flows and the transport
   isn't paused/winding (setting "Wait for footage"); "When the tape pauses" close (new
   file on resume) or continue. Counter per clip or since Record was pressed.
+  The per-clip counter counts footage written, not clock time, and a continued
+  file shows the ring while paused (0.3.2, after hardware test 6.8).
 - Settings: Live view / Recording / Advanced. Not yet: low-latency mode (after T3),
   HDV container choice, .srt (0.4).
 - Tests: 29 supervisor tests including T1 timelines, mutation-checked.

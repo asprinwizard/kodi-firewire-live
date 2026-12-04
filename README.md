@@ -140,8 +140,8 @@ ffmpeg -i 2026-12-01_214146.mkv -map 0 -c copy -f mpegts 2026-12-01_214146.m2t
 | Live view | Stream mode | Auto (ask the camera) | Auto asks the camera what it's sending, and keeps checking every second. You can also force HDV (copy) or DV (transcode to MPEG-2 for display). |
 | Recording | Recording folder | `/srv/firewire-live` | Must be writable by the Kodi user |
 | Recording | Wait for footage | on | Record only while the tape plays or the camera is live. Off: also record the still frames some DV cameras send while paused. |
-| Recording | When the tape pauses | Close the file | Or *Continue the same file* |
-| Recording | Counter shows | Time in this clip | Or *Time since Record was pressed* |
+| Recording | When the tape pauses | Close the file | Or *Continue the same file*: the ring shows and the counter freezes while paused, as nothing is written |
+| Recording | Counter shows | Time in this clip | Footage written to the current file (matches its length). Or *Time since Record was pressed* (clock time) |
 | Advanced | Loopback UDP port | 12345 | Local port between ffmpeg and Kodi |
 | Advanced | ffmpeg path | `/usr/bin/ffmpeg` | |
 | Advanced | Camera GUID | blank | Blank uses the first camera found. Set it if several are daisy-chained. |

@@ -131,6 +131,8 @@ class Supervisor:
         self.recording = False       # the user's intent (armed or writing)
         self.rec_pressed = None      # when Record was pressed
         self.clip_started = None     # when the current file started
+        self.clip_footage = 0.0      # seconds of footage written to it
+        self.rec_tick = None         # last handle_record() time
         # capture
         self.cap = None
         self.mode = None
@@ -227,17 +229,24 @@ class Supervisor:
                 try:
                     self.cap.start_recording(self.cfg.rec_folder)
                     self.clip_started = now
+                    self.clip_footage = 0.0
                 except OSError as e:
                     self.log(f"cannot record: {e}", error=True)
                     self.notify(f"Cannot record to {self.cfg.rec_folder}")
                     self.recording, self.rec_pressed = False, None
         if self.clip_started is not None and not (self.cap and self.cap.recording):
             self.clip_started = None          # file closed underneath us (restart)
+        # Count only footage actually written: with "continue the same file" a
+        # pause leaves no gap in the file, so it mustn't run the counter either.
+        writing = self.clip_started is not None and self.footage()
+        if writing and self.rec_tick is not None:
+            self.clip_footage += now - max(self.rec_tick, self.clip_started)
+        self.rec_tick = now
         if not self.recording:
             self.screen.set_recording(None, None)
         elif self.clip_started is not None:
-            start = self.clip_started if self.cfg.counter_per_clip else self.rec_pressed
-            self.screen.set_recording("rec", now - start)
+            elapsed = self.clip_footage if self.cfg.counter_per_clip else now - self.rec_pressed
+            self.screen.set_recording("rec" if writing else "armed", elapsed)
         else:
             self.screen.set_recording(
                 "armed", None if self.cfg.counter_per_clip else now - self.rec_pressed)
@@ -318,6 +327,21 @@ class Supervisor:
         self.player.play(f"udp://@127.0.0.1:{self.cfg.port}")
         self.set_phase("opening")
 
+    def _tape_halted(self):
+        """Data stopped: if the camera says the tape isn't playing, stop Kodi
+        (it would otherwise keep a growing buffer) and wait, keeping the
+        capture. Returns True if it did."""
+        self.poll(0)
+        if self.kind not in NOT_PLAYING:
+            return False
+        self.log(f"tape {self.kind}: waiting")
+        self.player.stop_quietly()
+        if self.cfg.close_on_pause:
+            self._stop_file()
+        self.set_phase("waiting")
+        self.screen.set_status(self.waiting_status())
+        return True
+
     def step(self):
         """One tick of the state machine."""
         if self.cap is None:
@@ -330,7 +354,7 @@ class Supervisor:
             # new capture straight away, which waits for the tape to play.
             tail = self.cap.stderr_tail()
             short_lived = now - self.phase_since < 2 and self.phase == "waiting"
-            self.teardown(why="ffmpeg exited: " + " | ".join(tail))
+            self.teardown(why="ffmpeg exited: " + " | ".join(tail[-3:]))
             self.next_try = now + EXIT_RETRY_S
             if short_lived and tail:
                 self.screen.set_status(f"ffmpeg error: {tail[-1][:90]}  (see {self.cfg.log_file})")
@@ -362,6 +386,8 @@ class Supervisor:
             return
 
         if self.phase == "opening":
+            if not self.data_flowing() and self._tape_halted():
+                return
             if self.player.is_playing_video():
                 self.screen.show()        # back on top of the fullscreen video window
                 self.screen.set_status(None)
@@ -373,16 +399,7 @@ class Supervisor:
 
         # live
         if not self.data_flowing():
-            self.poll(0)
-            if self.kind in NOT_PLAYING:
-                # Paused/stopped/winding: stop Kodi (it would otherwise keep a
-                # growing buffer) and wait, keeping the capture.
-                self.log(f"tape {self.kind}: waiting")
-                self.player.stop_quietly()
-                if self.cfg.close_on_pause:
-                    self._stop_file()
-                self.set_phase("waiting")
-                self.screen.set_status(self.waiting_status())
+            if self._tape_halted():
                 return
             if self.cap.stalled(STALL_S):
                 self.teardown(fault=True, why=f"stream stalled ({self.kind})")

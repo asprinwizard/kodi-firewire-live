@@ -169,9 +169,11 @@ class Player:
         self.user_stopped = False
         self.expect_stop = False
         self.started = None
+        self.opened = None
 
     def play(self, url):
         self.started = self.w.t
+        self.opened = None
         self.w.ev("player.play", url)
 
     def is_playing(self):
@@ -180,7 +182,11 @@ class Player:
         return self.ends_at is None or self.w.t < self.ends_at
 
     def is_playing_video(self):
-        return self.is_playing() and self.w.t >= self.started + self.starts_after
+        # Kodi needs data to open the stream; once open it keeps showing video.
+        if self.opened is None and self.is_playing() and self.w.data(self.w.t) \
+                and self.w.t >= self.started + self.starts_after:
+            self.opened = self.started
+        return self.is_playing() and self.opened == self.started
 
     def stop_quietly(self):
         self.expect_stop = True
@@ -447,6 +453,19 @@ class TestSupervisor(unittest.TestCase):
         stops = [e[0] for e in w.events if e[1] == "player.stop"]
         self.assertTrue(any(10 < t < 12 for t in stops), "Kodi stopped while paused")
 
+    def test_pause_before_kodi_starts_waits_instead_of_timing_out(self):
+        # Seen on hardware: Play, then Stop 4 s later while Kodi was still
+        # opening the stream -> "Kodi did not start playing" and a killed ffmpeg.
+        w = World(transport=timeline((0, PLAY), (3, PAUSE), (40, PLAY)))
+        s = make(w, player=Player(w, starts_after=6))
+        w.at(10, lambda: self.assertEqual(s.screen_fake.status, "Tape paused"))
+        w.at(60, press(s, sv.ACTION_STOP))
+        s.run()
+        n = w.names()
+        self.assertEqual(n.count("cap.start"), 1, "capture kept")
+        self.assertFalse(any("did not start" in m for m in s.logs), s.logs)
+        self.assertEqual(n.count("player.play"), 2, "playback restarted on resume")
+
     def test_stopped_tape_waits_without_faults(self):
         w = World(transport=timeline((0, STOP), (120, PLAY)))
         s = make(w)
@@ -551,6 +570,26 @@ class TestSupervisor(unittest.TestCase):
         w.at(40, press(s, sv.ACTION_STOP))
         s.run()
         self.assertEqual(w.names().count("cap.rec_start"), 1)
+
+    def test_continue_on_pause_counter_counts_footage_only(self):
+        # Seen on hardware: the counter kept running through the pause, but the
+        # file has no paused section. Ring + frozen counter while paused.
+        w = World(transport=timeline((0, PLAY), (20, PAUSE), (30, PLAY)))
+        s = make(w, close_on_pause=False)
+        w.at(5, press(s, sv.ACTION_RECORD))
+        seen = {}
+        w.at(19, lambda: seen.update(before=s.screen_fake.rec))
+        w.at(25, lambda: seen.update(paused=s.screen_fake.rec))
+        w.at(29, lambda: seen.update(paused_later=s.screen_fake.rec))
+        w.at(40, lambda: seen.update(after=s.screen_fake.rec))
+        w.at(41, press(s, sv.ACTION_STOP))
+        s.run()
+        self.assertEqual(seen["paused"][0], "armed", "ring while paused")
+        self.assertEqual(seen["paused"][1], seen["paused_later"][1], "counter frozen")
+        self.assertAlmostEqual(seen["paused"][1], seen["before"][1] + 1, delta=1.1)
+        self.assertEqual(seen["after"][0], "rec")
+        # 5..20 and 30..40 of footage, give or take the ~1 s pause detection
+        self.assertAlmostEqual(seen["after"][1], 25, delta=2)
 
     def test_still_frames_while_paused_are_shown_but_not_recorded(self):
         # DV camcorders keep sending still frames while paused.
