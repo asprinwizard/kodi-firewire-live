@@ -36,7 +36,7 @@ Same as the 0.2.0 tests. Report anything that differs from before.
 | 1.7 | JVC 720p HDV tape (if available): live, then record ~20 s, then play back | Detected as HDV (log shows `playing hdv`); picture, display goes to the tape's rate (50 Hz for 720p25/50); `.mkv` plays back |
 | 1.8 | GY-HD110 mixed-frame-rate tape, recording on: play through a rate change; when the camera stops, change its frame-rate setting and press play | "Waiting for HDV signal…" while stopped (bus resets every ~10 s: note if the camera reacts), then picture at the new rate (one display blank if the Hz changes, e.g. 25p→24p/30p), recording continues into a new file |
 
-Claude then checks `/tmp/firewire-live.log`, the new files in `/srv/firewire-live`, and
+Claude then checks `/var/tmp/firewire-live.log`, the new files in `/srv/firewire-live`, and
 that your refresh setting is back to **Always**. If everything passes, Claude pushes the
 refactor commit.
 
@@ -133,7 +133,7 @@ Install 0.3.0, then **restart Kodi** (it caches add-on text, see README).
 | 6.9 | Camera mode with a tape in standby | Live picture (camera reports RECORD pause) |
 | 6.10 | Exit | Back to Kodi, refresh setting restored |
 
-Claude checks `/tmp/firewire-live.log` (`camera: …` lines, no resets) and the files.
+Claude checks `/var/tmp/firewire-live.log` (`camera: …` lines, no resets) and the files.
 
 ## 7. 0.4 checks (dvgrab receiver, clip splitting)
 
@@ -156,7 +156,7 @@ pause and a play in the 10 s.
 | 7.7 | JVC 720p tape, recording through a scene change | Plays and records. Splitting: unknown (no Sony A1 data expected). Claude checks what it sends |
 | 7.8 | Settings → Advanced → Receiver: ffmpeg; repeat 7.1 | Works as 0.3 (one file, named by current time) |
 
-Claude checks `/tmp/firewire-live.log` (`recording to … (scene start)` lines) and the files
+Claude checks `/var/tmp/firewire-live.log` (`recording to … (scene start)` lines) and the files
 (`ffprobe` start frame, duration, tags).
 
 ## 8. 0.5 checks (conversion)
@@ -170,7 +170,7 @@ square pixels, no combing on a still frame grab, A/V in sync, `creation_time` an
 
 | # | You do | Expected |
 |---|---|---|
-| 8.1 | Settings → Conversion → H.264, speed Faster; record ~30 s from a tape; exit | Within a few seconds, `/tmp/firewire-live-convert.log` shows `converting …`; an `.mp4` appears next to the `.mkv`; notification "Converted …" |
+| 8.1 | Settings → Conversion → H.264, speed Faster; record ~30 s from a tape; exit | Within a few seconds, `/var/tmp/firewire-live-convert.log` shows `converting …`; an `.mp4` appears next to the `.mkv`; notification "Converted …" |
 | 8.2 | Start a long conversion (a few minutes of tape), then play any video in Kodi | Log: `pausing conversion`; playback smooth; after stopping: `resuming` |
 | 8.3 | Start FireWire Live during a conversion | Paused for the whole session, including while the tape is stopped |
 | 8.4 | Reboot mid-conversion | After restart it starts again; no `.converting.mp4` left behind at the end |
@@ -187,6 +187,20 @@ square pixels, no combing on a still frame grab, A/V in sync, `creation_time` an
 | 9.4 | Subtitles on; record a few minutes of HDV and of DV; play each in Kodi | Date and time shown, changing each second, still in step at the end |
 | 9.5 | Same with conversion on; play the `.mp4` | The same subtitles appear |
 | 9.6 | DV tape via dvgrab | The log shows `tape format: DV/DVCAM PAL` (or DVCPRO for a DVCPRO deck) |
+
+## 10. 0.7 checks (remote tape control, camera folders, counter delay)
+
+| # | You do | Expected |
+|---|---|---|
+| 10.1 | Tape playing: press ❚❚, then ▶ (or Play/Pause twice) | Tape pauses ("Tape paused"), then plays; picture back |
+| 10.2 | ⏩ while playing, then ▶ | Fast play with picture (DV) or "Fast-forward" (HDV), then normal play |
+| 10.3 | ■ while playing | Tape stops, "Tape stopped" at once, no "Reconnecting…" |
+| 10.4 | ■ again | FireWire Live exits |
+| 10.5 | Tape stopped: ⏪, then ■, then ▶ | Rewinds, stops, plays |
+| 10.6 | Record armed with tape stopped: ●, then ▶ | Recording starts with the footage |
+| 10.7 | *A folder per camera* on; record a few seconds from each camera | `/srv/firewire-live/Panasonic AG-DVX100B/…`, `…/Sony …/…` |
+| 10.8 | Counter delay Automatic; record across a scene change | Counter restarts when the new scene appears on screen (log: `latency … s`) |
+| 10.9 | Any button that does something unexpected | Note it; the log shows `ignored action N` for unmapped buttons |
 
 ## After the session
 

@@ -44,12 +44,25 @@ class World:
     def __init__(self, transport=lambda t: PLAY, mode=lambda t: "hdv", camera=lambda t: True,
                  data=None):
         self.t = 0.0
+        self.tape = []          # (time, state): changes made by tape commands
+        self.play_started = None
+        self.switching = True   # Kodi's "Adjust display refresh rate" in effect
+        self.switch_off_fails = False
         self.events = []        # (time, "who.what", detail)
         self.schedule = []      # (time, callable)
         self.abort_at = None
-        self.transport, self.mode, self.camera = transport, mode, camera
+        self.mode, self.camera = mode, camera
+        self._timeline = transport
         # data(t): is the camera sending? Default: whenever the transport says so.
         self.data = data or (lambda t: sends(self.transport(t)))
+
+    def transport(self, t):
+        """The tape's actual state: the timeline, or the latest command before t."""
+        state = self._timeline(t)
+        for at, st in self.tape:
+            if at <= t:
+                state = st
+        return state
 
     def at(self, t, fn):
         self.schedule.append((t, fn))
@@ -82,9 +95,26 @@ class Clock:
         return self.w.abort_at is not None and self.w.t >= self.w.abort_at
 
 
+COMMAND_STATES = {"play": PLAY, "pause": PAUSE, "stop": STOP, "cue": CUE,
+                  "review": (0x0C, 0xC3, 0x4F, "PLAY fastest reverse"),
+                  "wind forward": FF, "wind rewind": (0x0C, 0xC4, 0x65, "WIND rewind")}
+
+
 class Bus:
-    def __init__(self, w, transport_works=True):
+    def __init__(self, w, transport_works=True, accepts=True, report_lag=0.0,
+                 name="Sony HDR-FX1E"):
+        """report_lag: the camera reports its state this late (DVX100B: ~7 s)."""
         self.w, self.transport_works = w, transport_works
+        self.accepts, self.report_lag, self.name = accepts, report_lag, name
+
+    def command(self, node, name):
+        self.w.ev("bus.command", name)
+        if self.accepts:
+            self.w.tape.append((self.w.t, COMMAND_STATES[name]))
+        return self.accepts
+
+    def camera_name(self, node):
+        return self.name
 
     def find_camera(self, guid):
         return 1 if self.w.camera(self.w.t) else None
@@ -93,7 +123,7 @@ class Bus:
         return self.w.mode(self.w.t)
 
     def transport_state(self, node):
-        return self.w.transport(self.w.t) if self.transport_works else None
+        return self.w.transport(self.w.t - self.report_lag) if self.transport_works else None
 
     def reset(self):
         self.w.ev("bus.reset")
@@ -105,12 +135,13 @@ class Capture:
     (ffmpeg ignores SIGINT while blocked and is killed)."""
 
     def __init__(self, w, mode, data_after=0.5, dies_at=None, rec_fails=False,
-                 exits_when_stopped=False, match_mode=True, scenes_at=()):
+                 exits_when_stopped=False, match_mode=True, scenes_at=(), split_lag=0.0):
         self.w, self.mode = w, mode
         self.t0 = w.t
         self.data_after, self.dies_at, self.rec_fails = data_after, dies_at, rec_fails
         self.exits_when_stopped, self.match_mode = exits_when_stopped, match_mode
         self.scenes_at = scenes_at       # tape times where a new scene starts
+        self.split_lag = split_lag       # the split is decided this late (HDV: a GOP)
         self.forgets = []                # times forget_preroll() was called
         self.recording = False
         self.error = None
@@ -138,6 +169,11 @@ class Capture:
             return False
         return True
 
+    @property
+    def listening_since(self):
+        """Kodi binds the port when it's told to play."""
+        return self.w.play_started
+
     def stalled(self, s):
         ld = self.last_data
         return ld is not None and self.w.t - ld > s
@@ -150,7 +186,17 @@ class Capture:
         """Files started: 1 once recording, +1 per scene passed while recording."""
         if not self.recording:
             return self._clips
-        return self._clips + sum(1 for t in self.scenes_at if self._rec_t0 < t <= self.w.t)
+        return self._clips + len(self._scenes_passed())
+
+    def _scenes_passed(self):
+        return [t for t in self.scenes_at if self._rec_t0 < t <= self.w.t - self.split_lag]
+
+    @property
+    def clip_since(self):
+        if not self.recording:
+            return None
+        passed = self._scenes_passed()
+        return passed[-1] if passed else self._rec_t0
 
     def start_recording(self, folder):
         if self.rec_fails:
@@ -189,6 +235,7 @@ class Player:
 
     def play(self, url):
         self.started = self.w.t
+        self.w.play_started = self.w.t
         self.opened = None
         self.w.ev("player.play", url)
 
@@ -245,9 +292,13 @@ class Refresh:
         self.w = w
 
     def engage(self):
+        self.w.switching = self.w.switch_off_fails   # the add-on turns it off
+        self.off = not self.w.switching
         self.w.ev("refresh.engage")
 
     def release(self):
+        self.w.switching = True
+        self.off = False
         self.w.ev("refresh.release")
 
 
@@ -275,7 +326,7 @@ class TestSupervisor(unittest.TestCase):
     def test_normal_start_play_and_quit(self):
         w = World()
         s = make(w)
-        w.at(10, press(s, sv.ACTION_STOP))
+        w.at(10, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n[0], "refresh.engage")
@@ -285,7 +336,7 @@ class TestSupervisor(unittest.TestCase):
         self.assertIn("playing hdv", s.logs)
         # On quit the refresh setting is restored before playback stops, so the
         # display switches back; capture stops cleanly; no bus reset.
-        self.assertLess(n.index("refresh.release"), n.index("player.stop"))
+        self.assertGreater(n.index("refresh.release"), n.index("player.stop"))
         self.assertIn(("cap.stop", "clean"), w.pairs())
         self.assertNotIn("bus.reset", n)
         self.assertEqual(n[-1], "screen.close")
@@ -301,7 +352,7 @@ class TestSupervisor(unittest.TestCase):
     def test_playing_but_no_data_resets_bus_before_next_attempt(self):
         w = World(data=lambda t: False)          # says PLAY, sends nothing
         s = make(w)
-        w.at(30, press(s, sv.ACTION_STOP))
+        w.at(30, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         first_stop = n.index("cap.stop")
@@ -312,7 +363,7 @@ class TestSupervisor(unittest.TestCase):
     def test_format_switch_restarts_capture_in_new_mode(self):
         w = World(mode=lambda t: "hdv" if t < 10 else "dv")
         s = make(w)
-        w.at(20, press(s, sv.ACTION_STOP))
+        w.at(20, press(s, sv.ACTION_NAV_BACK))
         s.run()
         starts = [e[2] for e in w.events if e[1] == "cap.start"]
         self.assertEqual(starts[:2], ["hdv", "dv"])
@@ -323,7 +374,7 @@ class TestSupervisor(unittest.TestCase):
         # The 0.2 re-plug bug: after a format change the old connection must go.
         w = World(mode=lambda t: "hdv" if t < 10 else "dv")
         s = make(w)
-        w.at(20, press(s, sv.ACTION_STOP))
+        w.at(20, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertIn(("cap.stop", "killed"), w.pairs(), "HDV capture gets no DV data")
         n = w.names()
@@ -333,14 +384,14 @@ class TestSupervisor(unittest.TestCase):
         w = World(mode=lambda t: "hdv" if t < 10 else "dv")
         s = make(w, forced=sv.MODE_DV,
                  capture=lambda w_, m: Capture(w_, m, match_mode=False))
-        w.at(20, press(s, sv.ACTION_STOP))
+        w.at(20, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertEqual([e[2] for e in w.events if e[1] == "cap.start"], ["dv"])
 
     def test_stall_while_playing_restarts_and_resets(self):
         w = World(data=lambda t: t < 8 or t > 20)   # camera says PLAY throughout
         s = make(w)
-        w.at(35, press(s, sv.ACTION_STOP))
+        w.at(35, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertTrue(any(m.startswith("stream stalled") for m in s.logs))
         self.assertIn(("cap.stop", "killed"), w.pairs())
@@ -357,7 +408,7 @@ class TestSupervisor(unittest.TestCase):
             caps.append(c)
             return c
         s = make(w, capture=factory)
-        w.at(25, press(s, sv.ACTION_STOP))
+        w.at(25, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertTrue(any(m.startswith("receiver exited") for m in s.logs))
         self.assertEqual(len(caps), 2)
@@ -371,7 +422,7 @@ class TestSupervisor(unittest.TestCase):
         w.at(15, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 10, delta=0.5))
         w.at(20, press(s, sv.ACTION_RECORD))
         w.at(21, lambda: self.assertIsNone(s.screen_fake.rec))
-        w.at(25, press(s, sv.ACTION_STOP))
+        w.at(25, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("cap.rec_start"), 1)
@@ -383,7 +434,7 @@ class TestSupervisor(unittest.TestCase):
         w.at(5, press(s, sv.ACTION_RECORD))
         w.at(25, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 20, delta=0.5,
                                                 msg="session counter keeps running"))
-        w.at(30, press(s, sv.ACTION_STOP))
+        w.at(30, press(s, sv.ACTION_NAV_BACK))
         s.run()
         recs = [e[2] for e in w.events if e[1] == "cap.rec_start"]
         self.assertEqual(recs, ["hdv", "dv"])
@@ -392,12 +443,12 @@ class TestSupervisor(unittest.TestCase):
         w = World()
         s = make(w, capture=lambda w_, m: Capture(w_, m, rec_fails=True))
         w.at(5, press(s, sv.ACTION_RECORD))
-        w.at(10, press(s, sv.ACTION_STOP))
+        w.at(10, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertTrue(any("Cannot record" in m for m in s.notes))
         self.assertFalse(s.recording)
 
-    def test_user_stopping_kodi_player_ends_session(self):
+    def test_user_stopping_kodi_player_stops_the_tape(self):
         w = World()
         player = Player(w)
         s = make(w, player=player)
@@ -405,8 +456,11 @@ class TestSupervisor(unittest.TestCase):
         def user_stop():
             player.user_stopped = True
         w.at(10, user_stop)
+        w.at(20, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertEqual(w.names().count("player.play"), 1, "no restart after a user stop")
+        self.assertIn(("bus.command", "stop"), [(e[1], e[2]) for e in w.events if len(e) > 2])
+        self.assertGreaterEqual(w.t, 20, "stops the tape rather than exiting")
 
     def test_kodi_ending_playback_restarts_it(self):
         w = World()
@@ -416,9 +470,9 @@ class TestSupervisor(unittest.TestCase):
         def unstick():
             player.ends_at = None
         w.at(12, unstick)
-        w.at(20, press(s, sv.ACTION_STOP))
+        w.at(20, press(s, sv.ACTION_NAV_BACK))
         s.run()
-        self.assertIn("Kodi stopped playing; restarting playback", s.logs)
+        self.assertIn("Kodi stopped playing; waiting to restart playback", s.logs)
         self.assertGreaterEqual(w.names().count("player.play"), 2)
 
     def test_fatal_error_notifies_and_ends(self):
@@ -463,7 +517,7 @@ class TestSupervisor(unittest.TestCase):
         w = World(transport=timeline((0, PLAY), (10, PAUSE), (40, PLAY)))
         s = make(w)
         w.at(30, lambda: self.assertEqual(s.screen_fake.status, "Tape paused"))
-        w.at(55, press(s, sv.ACTION_STOP))
+        w.at(55, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("cap.start"), 1, "one capture throughout")
@@ -479,8 +533,10 @@ class TestSupervisor(unittest.TestCase):
         # opening the stream -> "Kodi did not start playing" and a killed ffmpeg.
         w = World(transport=timeline((0, PLAY), (3, PAUSE), (40, PLAY)))
         s = make(w, player=Player(w, starts_after=6))
-        w.at(10, lambda: self.assertEqual(s.screen_fake.status, "Tape paused"))
-        w.at(60, press(s, sv.ACTION_STOP))
+        # This fake never opens without fresh data, so the stop waits the full
+        # OPEN_GRACE_S (real Kodi opens on what it buffered, then stops).
+        w.at(3 + sv.OPEN_GRACE_S + 3, lambda: self.assertEqual(s.screen_fake.status, "Tape paused"))
+        w.at(60, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("cap.start"), 1, "capture kept")
@@ -494,11 +550,11 @@ class TestSupervisor(unittest.TestCase):
         s = make(w, player=Player(w, lag=lag))
         w.at(15, lambda: self.assertAlmostEqual(s.drift, 0, delta=0.05))
         w.at(50, lambda: self.assertAlmostEqual(s.drift, 2, delta=0.05))
-        w.at(51, press(s, sv.ACTION_STOP))
+        w.at(51, press(s, sv.ACTION_NAV_BACK))
         s.run()
         drift_logs = [m for m in s.logs if m.startswith("latency drift")]
         self.assertGreaterEqual(len(drift_logs), 4, s.logs)
-        self.assertEqual(drift_logs[-1], "latency drift: +2.00 s")
+        self.assertTrue(drift_logs[-1].startswith("latency drift: +2.00 s"), drift_logs[-1])
 
     def test_latency_drift_baseline_resets_on_playback_restart(self):
         lag = lambda t: min(max(t - 5, 0), 10) / 10      # 1 s behind by t=15
@@ -506,14 +562,14 @@ class TestSupervisor(unittest.TestCase):
         s = make(w, player=Player(w, lag=lambda t: lag(t) if t < 20 else 0.0))
         w.at(19, lambda: self.assertAlmostEqual(s.drift, 1, delta=0.1))
         w.at(45, lambda: self.assertAlmostEqual(s.drift, 0, delta=0.05))
-        w.at(46, press(s, sv.ACTION_STOP))
+        w.at(46, press(s, sv.ACTION_NAV_BACK))
         s.run()
 
     def test_stopped_tape_waits_without_faults(self):
         w = World(transport=timeline((0, STOP), (120, PLAY)))
         s = make(w)
         w.at(60, lambda: self.assertEqual(s.screen_fake.status, "Tape stopped"))
-        w.at(130, press(s, sv.ACTION_STOP))
+        w.at(130, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("cap.start"), 1)
@@ -524,7 +580,7 @@ class TestSupervisor(unittest.TestCase):
         w = World(transport=timeline((0, PLAY), (10, STOP), (60, PLAY)))
         s = make(w, capture=lambda w_, m: Capture(w_, m, exits_when_stopped=True))
         w.at(30, lambda: self.assertEqual(s.screen_fake.status, "Tape stopped"))
-        w.at(70, press(s, sv.ACTION_STOP))
+        w.at(70, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("cap.start"), 2, "one restart after ffmpeg exits, then it waits")
@@ -534,7 +590,7 @@ class TestSupervisor(unittest.TestCase):
     def test_labels_follow_the_tape(self):
         w = World(transport=timeline((0, STOP), (5, FF), (10, STOP), (15, EJECTED)))
         s = make(w)
-        w.at(20, press(s, sv.ACTION_STOP))
+        w.at(20, press(s, sv.ACTION_NAV_BACK))
         s.run()
         shown = [e[2] for e in w.events if e[1] == "screen.status"]
         for label in ("Tape stopped", "Fast-forward", "No tape"):
@@ -544,7 +600,7 @@ class TestSupervisor(unittest.TestCase):
     def test_camera_mode_standby_is_live(self):
         w = World(transport=lambda t: STANDBY)
         s = make(w)
-        w.at(10, press(s, sv.ACTION_STOP))
+        w.at(10, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertIn("player.play", w.names())
         self.assertEqual(s.screen_fake.status, None)
@@ -553,7 +609,7 @@ class TestSupervisor(unittest.TestCase):
         # Some camcorders stream live while reporting WIND stop (finding B).
         w = World(transport=lambda t: STOP, data=lambda t: True)
         s = make(w)
-        w.at(10, press(s, sv.ACTION_STOP))
+        w.at(10, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertIn("player.play", w.names())
         self.assertNotIn("bus.reset", w.names())
@@ -561,7 +617,7 @@ class TestSupervisor(unittest.TestCase):
     def test_cue_is_not_a_fault(self):
         w = World(transport=timeline((0, PLAY), (10, CUE), (20, PLAY)))
         s = make(w)
-        w.at(30, press(s, sv.ACTION_STOP))
+        w.at(30, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertNotIn("bus.reset", w.names())
         self.assertEqual(w.names().count("cap.start"), 1)
@@ -569,7 +625,7 @@ class TestSupervisor(unittest.TestCase):
     def test_unknown_transport_backs_off_and_limits_resets(self):
         w = World(data=lambda t: False)
         s = make(w, bus=Bus(w, transport_works=False))
-        w.at(600, press(s, sv.ACTION_STOP))
+        w.at(600, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         starts = [e[0] for e in w.events if e[1] == "cap.start"]
@@ -589,7 +645,7 @@ class TestSupervisor(unittest.TestCase):
         w.at(30, lambda: self.assertEqual(s.screen_fake.rec[0], "rec"))
         w.at(30, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 10, delta=1.0,
                                                 msg="per-clip counter starts at the footage"))
-        w.at(35, press(s, sv.ACTION_STOP))
+        w.at(35, press(s, sv.ACTION_NAV_BACK))
         s.run()
         recs = [e for e in w.events if e[1] == "cap.rec_start"]
         self.assertEqual(len(recs), 1)
@@ -600,7 +656,7 @@ class TestSupervisor(unittest.TestCase):
         s = make(w)
         w.at(5, press(s, sv.ACTION_RECORD))
         w.at(25, lambda: self.assertEqual(s.screen_fake.rec, ("armed", None)))
-        w.at(40, press(s, sv.ACTION_STOP))
+        w.at(40, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("cap.rec_start"), 2, "a new file after the pause")
@@ -610,7 +666,7 @@ class TestSupervisor(unittest.TestCase):
         w = World(transport=timeline((0, PLAY), (20, PAUSE), (30, PLAY)))
         s = make(w, close_on_pause=False)
         w.at(5, press(s, sv.ACTION_RECORD))
-        w.at(40, press(s, sv.ACTION_STOP))
+        w.at(40, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertEqual(w.names().count("cap.rec_start"), 1)
 
@@ -625,7 +681,7 @@ class TestSupervisor(unittest.TestCase):
         w.at(25, lambda: seen.update(paused=s.screen_fake.rec))
         w.at(29, lambda: seen.update(paused_later=s.screen_fake.rec))
         w.at(40, lambda: seen.update(after=s.screen_fake.rec))
-        w.at(41, press(s, sv.ACTION_STOP))
+        w.at(41, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertEqual(seen["paused"][0], "armed", "ring while paused")
         self.assertEqual(seen["paused"][1], seen["paused_later"][1], "counter frozen")
@@ -640,7 +696,7 @@ class TestSupervisor(unittest.TestCase):
         caps = []
         s = make(w, capture=lambda w_, m: caps.append(Capture(w_, m)) or caps[-1])
         w.at(5, press(s, sv.ACTION_RECORD))
-        w.at(40, press(s, sv.ACTION_STOP))
+        w.at(40, press(s, sv.ACTION_NAV_BACK))
         s.run()
         n = w.names()
         self.assertEqual(n.count("player.play"), 1, "picture stays up")
@@ -661,7 +717,7 @@ class TestSupervisor(unittest.TestCase):
         w.at(5, press(s, sv.ACTION_RECORD))
         w.at(19, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 14, delta=1))
         w.at(25, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 5, delta=1))
-        w.at(26, press(s, sv.ACTION_STOP))
+        w.at(26, press(s, sv.ACTION_NAV_BACK))
         s.run()
         self.assertEqual(w.names().count("cap.rec_start"), 1, "the capture splits by itself")
 
@@ -672,7 +728,7 @@ class TestSupervisor(unittest.TestCase):
         w.at(10, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 5, delta=0.5))
         w.at(10, lambda: self.assertEqual(s.screen_fake.rec[0], "armed"))
         w.at(30, lambda: self.assertAlmostEqual(s.screen_fake.rec[1], 25, delta=0.5))
-        w.at(35, press(s, sv.ACTION_STOP))
+        w.at(35, press(s, sv.ACTION_NAV_BACK))
         s.run()
 
 

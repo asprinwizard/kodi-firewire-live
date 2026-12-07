@@ -92,8 +92,16 @@ yourself with `./build.sh`, which needs only `python3` and writes to `dist/`. Th
 | Remote button | Action |
 |---|---|
 | ● Record | Start/stop recording. A red dot and `HH:MM:SS` counter appear top right. Pressed while the tape is stopped or paused, it **arms** recording: a hollow ring and `--:--:--` until the tape plays. |
-| Stop or Back | Exit (also stops any recording) |
+| ▶ / ❚❚ (Play, Pause, Play/Pause) | Play or pause the **tape** |
+| ■ Stop | Stop the tape. Pressed again (tape already stopped, or the camera in camera mode), exit. Also works while the picture is starting, when Kodi gets the button rather than the add-on |
+| ⏩ / ⏪ | While playing or paused: fast play with picture (cue/review). Stopped: fast wind |
+| Back | Exit (also stops any recording) |
 | anything else | Ignored, so no menus or OSD can appear on the output |
+
+The tape buttons work with cameras that accept AV/C tape commands (most DV/HDV
+camcorders and decks do, in VCR/play mode). The log shows each one as `tape play:
+accepted` or `rejected`. Combined with armed recording: press ●, then ▶, and the
+recording starts with the footage.
 
 The add-on asks the camera what the tape is doing. When the tape is paused, stopped,
 winding or ejected, the screen goes black with *Tape paused*, *Tape stopped*,
@@ -108,13 +116,20 @@ A recording carries on into a new file.
 
 If Kodi's *Adjust display refresh rate* is on, Kodi normally switches the HDMI output on
 every playback start and stop. Each switch blanks the TV or capture device for a moment.
-For the session, the add-on sets it to *On start*: one switch when the first picture
-appears, then none, even across tape format changes. Your setting is restored when you
+For the session, the add-on turns it *Off*: Kodi 21 can freeze if playback is stopped while
+it's switching the display (which it does as a stream opens), and tape format changes stop
+and restart playback. The preview plays at the menu's refresh rate; recordings aren't
+affected. Your setting is restored when you
 exit. It's also restored on the next run if Kodi crashed mid-session.
 
 ### Recordings
 
-Recordings go to `/srv/firewire-live`, **a file per scene**: a new file starts where the tape
+The counter is delayed to match the picture, which runs a few seconds behind the tape,
+so at a scene change it restarts when the new scene appears on screen. The delay is
+measured automatically (logged as `latency … s`); it can also be set by hand.
+
+Recordings go to `/srv/firewire-live` (or, with *A folder per camera*, a folder in it named
+from the camera, e.g. `/srv/firewire-live/Panasonic AG-DVX100B/`), **a file per scene**: a new file starts where the tape
 shows a new recording, from the camera's scene marker or a jump in the tape's timecode
 (the same rules as `dvgrab -autosplit`). Fast-forward, rewind and pause never split a file.
 Each file is named from the date and time its scene was recorded, e.g.
@@ -186,7 +201,7 @@ a conversion cut short starts again from the beginning.
 The `.mp4` is written as `NAME.converting.mp4` and renamed when it's finished and
 `ffprobe` shows it's as long as the original. Only then, and only if you turn it on, is
 the original deleted. Failed jobs are set aside (in the add-on's profile folder,
-`queue/failed`) and logged to `/tmp/firewire-live-convert.log`.
+`queue/failed`) and logged to `/var/tmp/firewire-live-convert.log`.
 
 Only recordings made after conversion is turned on are converted.
 
@@ -202,6 +217,8 @@ Only recordings made after conversion is turned on are converted.
 | Recording | Also split when the recording time jumps by more than | Off | 1 minute to 1 hour. For tapes without scene markers. Shown at settings level *Standard* and above. |
 | Recording | Keep footage from before Record is pressed | 2 seconds | Or Off, or 5 seconds. Never earlier than the scene's start or a pause. The counter still starts at 0. |
 | Recording | Write subtitles with the recording date | off | An `.srt` per file. Needs dates on the tape (DV via dvgrab, Sony/Canon HDV). |
+| Recording | A folder per camera | off | A folder per camera make and model, as the camera reports it (else `Camera <GUID>`) |
+| Recording | Delay the counter to match the picture | Automatic | Measured from Kodi's playback. Or Off, or 1 to 5 seconds. |
 | Recording | Counter shows | Time in this clip | Footage written to the current file (matches its length). Or *Time since Record was pressed* (clock time) |
 | Conversion | Convert recordings to | Don't convert | *H.264 .mp4* or *H.265 .mp4* (smaller files, about twice as slow) |
 | Conversion | Size | 1920×1080 | Or *Same as the tape* (square pixels: HDV 1920×1080, PAL DV 768×576) |
@@ -217,8 +234,9 @@ The Advanced settings show when Kodi's settings level is *Advanced* or *Expert*.
 
 ## Troubleshooting
 
-The add-on writes a log to **`/tmp/firewire-live.log`**, readable without root. Kodi's own
-log (`~kodi/.kodi/temp/kodi.log`) has the same lines.
+The add-on writes a log to **`/var/tmp/firewire-live.log`**, readable without root and kept
+across a reboot; the previous session's is `/var/tmp/firewire-live.old.log`. Kodi's own log
+(`~kodi/.kodi/temp/kodi.log`, previous session `kodi.old.log`) has the same lines.
 
 | On screen | Fix |
 |---|---|
@@ -253,7 +271,9 @@ kodi-send --action="PlayMedia(udp://@127.0.0.1:12345)"
   ffmpeg as subprocesses.
 - `script.firewire.live/resources/lib/firewire.py`: camera discovery, HDV/DV query (AV/C)
   and bus reset via `libraw1394`/`libavc1394` (ctypes). No Kodi imports: run
-  `python3 firewire.py` to see the camera and its mode, or `python3 firewire.py reset`.
+  `python3 firewire.py` to see the camera, its name and mode, `python3 firewire.py reset`,
+  or `python3 firewire.py cmd play` (also pause, stop, cue, review, "wind forward",
+  "wind rewind").
 - `script.firewire.live/resources/lib/capture.py`: the receivers (dvgrab, ffmpeg), UDP
   feed and recording. No Kodi imports: `python3 capture.py ffmpeg|cat hdv|dv FILE PORT
   FOLDER SECONDS` replays a file as if it came from a camera and records it (`cat` stands

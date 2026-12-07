@@ -250,6 +250,12 @@ class _ClipRecorder:
         self.clips = 0
         self.error = None
         self.holding = False
+        # When the data starting the current file arrived (clock()): the
+        # on-screen clip counter counts from there, not from when the split was
+        # decided (HDV: one GOP later).
+        self.clock = time.monotonic
+        self.clip_since = None
+        self._data_since = None
         os.makedirs(folder, exist_ok=True)
 
     def begin_preroll(self):
@@ -281,6 +287,7 @@ class _ClipRecorder:
         if srt:
             srt.open(os.path.splitext(self.path)[0] + ".srt")
         self.clips += 1
+        self.clip_since = self._data_since if self._data_since is not None else self.clock()
         why = f" ({reason})" if reason else ""
         self.log(f"recording to {self.path}{why}"
                  + (f", tape {tc_text(meta.timecode)}" if meta and meta.timecode else ""))
@@ -364,6 +371,7 @@ class DvClipRecorder(_ClipRecorder):
         meta = tapemeta.dv_meta(frame)
         if not meta.normal_speed:
             return
+        self._data_since = self.clock()
         reason = self.splitter.check(meta) if self.splitter else None
         if self.file is None or reason:
             self._new_file(meta, reason if self.file is not None else None)
@@ -388,6 +396,7 @@ class HdvClipRecorder(_ClipRecorder):
         self.gop = []             # the GOP being collected: data chunks
         self.gop_metas = []
         self.started = False      # seen a GOP start yet
+        self.gop_since = None     # when the GOP being collected started arriving
         self._reset_position()
 
     def open_file(self, path, meta):
@@ -436,6 +445,7 @@ class HdvClipRecorder(_ClipRecorder):
             else:
                 self.gop_metas = []       # before the first GOP: not recorded
             self.started = True
+            self.gop_since = self.clock()
             prev = g
         self.gop_metas.extend(m for _, m in metas[mi:])
         if self.started:
@@ -444,6 +454,7 @@ class HdvClipRecorder(_ClipRecorder):
             self.gop_metas = []
 
     def _flush_gop(self):
+        self._data_since = self.gop_since
         data = b"".join(self.gop)
         metas, self.gop, self.gop_metas = self.gop_metas, [], []
         if not data:

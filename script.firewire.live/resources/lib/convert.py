@@ -134,6 +134,8 @@ def plan(src, info, settings, ffmpeg="ffmpeg"):
     when = recorded_date(src, info)
     if when:
         cmd += ["-metadata", f"creation_time={when}"]
+    # No timecode track: DV's comes from ffmpeg's dv muxer, not the tape (0.4 finding).
+    cmd += ["-write_tmcd", "0"]
     cmd += ["-movflags", "+faststart+use_metadata_tags", "-progress", "pipe:1", "-nostats",
             "-f", "mp4", os.path.splitext(src)[0] + PART]
     return cmd

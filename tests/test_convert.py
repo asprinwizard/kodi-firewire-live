@@ -80,6 +80,11 @@ class TestPlan(unittest.TestCase):
                          ("libx265", "25", "veryfast", "hvc1"))
         self.assertNotIn("-c:a", cmd)
 
+    def test_no_timecode_track(self):
+        # Seen on the box: DV's made-up timecode became a tmcd track.
+        cmd = convert.plan("/r/a.dv", info(), Settings())
+        self.assertEqual(arg(cmd, "-write_tmcd"), "0")
+
     def test_date_from_tag_wins(self):
         cmd = convert.plan("/r/2026-01-01_000000.mkv",
                            info(tags={"DATE_RECORDED": "2007-06-14 10:15:03"}), Settings())

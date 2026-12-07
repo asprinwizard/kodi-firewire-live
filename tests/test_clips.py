@@ -87,6 +87,14 @@ def a1(tc=(1, 2, 3, 4), recorded=datetime.datetime(2007, 6, 14, 10, 15, 3), scen
     return ts(A1, b"\x00" + bytes(d), start=True)
 
 
+REAL_A1 = (
+    "4748113d3e00" + "ff" * 61 +
+    "000001bf00734439ccec0403010d5306107fc505004316a00538043324f400c00146046307e1d4"
+    "97c0ffc3f226ff94d9d110ffffffffffffffffffffffffffffff01000000004a0f70d0411fff71"
+    "ff7fffff7fffff38814b0f70d0411fff71ff7fffff7fffff3881490f70d0411fff71ff7fffff7f"
+    "ffff3881")
+
+
 def gop_start(marker=0):
     return ts(VIDEO, bytes([0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0, marker]) + clips.SEQUENCE_HEADER,
               start=True)
@@ -132,6 +140,22 @@ class TestHdvMeta(unittest.TestCase):
         self.assertEqual(tapemeta.sony_a1_meta(a1((12, 34, 56, 24), rd, scene=True)),
                          Meta((12, 34, 56, 24), rd, True, True))
         self.assertFalse(tapemeta.sony_a1_meta(a1()).new_recording)
+
+    def test_real_sony_hvr_a1e_packet(self):
+        # Golden: a scene-start A1 packet from a raw dvgrab capture (2026-12-06).
+        # PES (00 00 01 BF) after an adaptation field, PUSI set, no pointer field.
+        pkt = bytes.fromhex(REAL_A1)
+        self.assertEqual(tapemeta.sony_a1_meta(pkt),
+                         Meta((0, 17, 54, 21), datetime.datetime(2026, 12, 3, 11, 59, 14),
+                              True, True))
+
+    def test_a1_without_payload_unit_start(self):
+        # dvgrab reads from the payload start when PUSI isn't set (no pointer field).
+        rd = datetime.datetime(2008, 2, 29, 23, 5, 9)
+        pkt = bytearray(a1((12, 34, 56, 24), rd, scene=True))
+        pkt[1] &= ~0x40
+        pkt[4:] = pkt[5:] + b"\xff"              # no pointer field
+        self.assertEqual(tapemeta.sony_a1_meta(bytes(pkt)), Meta((12, 34, 56, 24), rd, True, True))
 
     def test_unset_fields(self):
         pkt = ts(A1, b"\x00" + b"\xff" * 60, start=True)

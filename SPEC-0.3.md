@@ -303,6 +303,7 @@ TI/LSI card as the fix.
 | **0.4** | dvgrab receiver (or helper-process fallback). True raw `.dv`. F3 clip splitting (DV, then HDV). Pre-roll. MKV tags. DVCAM/DVCPRO25 labelling. | T2, T5, T6 |
 | **0.5** | `xbmc.service` conversion queue, H.264/H.265 1080p | T4 |
 | **0.6** | 0.4 leftovers: pre-roll, `.srt`, recording-date-gap setting, DV format label | T2, T5 |
+| **0.7** | Remote buttons drive the tape (AV/C), a folder per camera, counter delayed to the preview | T3 |
 
 ## Testing
 
@@ -431,6 +432,19 @@ As F5, with these decisions:
   Worker), mutation-checked.
 
 
+Checked on the box (2026-12-05, 20 s clips of real recordings, speed *Faster*):
+- HDV `.mkv` (1440×1080 TFF) → 1920×1080 progressive 50 fps; idet: source 200/200 TFF,
+  output 400/400 progressive; no combing in frame grabs. H.264 25 s (11 Mb/s),
+  H.265 44 s (2.9 Mb/s) for 20 s of tape, so about 1.25× and 2.2× real time.
+- DV `.dv` (PAL 4:3) → pillarboxed 1920×1080 50p, geometry correct, 17 s (17.9 Mb/s:
+  upscaled DV noise is expensive; *Balanced* or *Smaller files* shrink it).
+- Durations within 0.03 s of the source, so the 0.25 s tolerance holds. Video starts
+  0.12 s after audio, as in the source (sync kept). `creation_time` set.
+- Found: DV outputs had a `tmcd` track from ffmpeg's made-up DV timecode. Fixed in
+  0.6.1 (`-write_tmcd 0`).
+- 0.6 `.srt` on real HDV (fake_scenes A1 data, `cat` as receiver): two files split at
+  the injected scene, each cue ending within 0.07 s of the file's duration.
+
 ### 0.6 implementation notes (2026-12-04, box offline while built)
 
 The 0.4 leftovers:
@@ -480,3 +494,176 @@ Devil's-advocate review (separate agent, primary sources) on the first draft. Ch
 | Script add-on can't host a background queue | F5: `xbmc.service` extension, paused during live view |
 | Smaller points: audio re-packed / ch 3–4 lost; DVCAM not detectable; DVCPRO via VAUX STYPE; bwdif parity; settings overlap; WIND vs PLAY-cue; start-of-scene lost with 1 s polling | Folded into A, F4, F5, F6 |
 | Missing: testable supervisor, source of golden files, strip AUX for Kodi, dvgrab `-noavc` CMP check, rec date in MKV | Added to Testing, architecture, T6, F3 |
+
+### 0.7 implementation notes (2026-12-05)
+
+From the first DV session (Panasonic AG-DVX100B, NTSC, via dvgrab): scene splitting,
+dates and pre-roll worked. Asked for next: tape control from the remote, a folder per
+camera, and a counter that matches the delayed picture (about 3 s behind).
+
+- **Tape control**: `Bus.command(node, name)` sends AV/C VCR CONTROL commands: PLAY
+  (0xC3) forward 0x75 / forward pause 0x7D / fastest forward 0x3F (cue) / fastest reverse
+  0x4F (review); WIND (0xC4) stop 0x60 / fast forward 0x75 / rewind 0x65. Accepted =
+  response ACCEPTED or INTERIM. Kodi actions: Play 79, Pause 12, PlayPause 229, Stop 13,
+  FastForward 77, Rewind 78. Stop stops a tape that's playing, paused or winding, and
+  exits otherwise (stopped, camera mode, no tape, state unknown); Back exits. FF/REW cue or
+  review when the tape is in a PLAY state (incl. cue/review), else wind (as libavc1394's
+  `avc1394_vcr_forward`). Pause from a wind pauses (still picture).
+- **Stale state**: the DVX100B reported PLAY for ~7 s after its tape stopped; the
+  supervisor took the missing data for a stall and restarted the capture. Now an
+  accepted command sets the expected state, and for 10 s a report of the *previous*
+  state is ignored as stale. Any other report is believed at once.
+- **Camera folders** (setting, off): `vendor_name model_name` from
+  `/sys/bus/firewire/devices/fw*/` matched by GUID (model from the unit directory if not
+  on the device); fallback `Camera <GUID>`. Made filesystem-safe.
+- **Counter delay** (setting Automatic / Off / 1-5 s): the displayed value is the counter
+  as it was `delay` seconds ago (a short history), so a scene's reset reaches the screen
+  with its picture. Not delayed while there's no picture (paused, waiting). A recording's
+  first seconds show 0 until its footage is on screen. Automatic latency = (now − when Kodi
+  started receiving) − Kodi's play position; "started receiving" comes from the loopback
+  UDP socket, now connected, whose sends fail (ECONNREFUSED) while nothing listens. Logged
+  with the drift line. DV's transcoder delay isn't included (send time, not capture time),
+  so DV may read a little low: set it by hand if the reset is early.
+- Also: DV decoder dropout warnings ("Concealing bitstream errors") counted, not logged;
+  capture closes its process pipes on stop.
+- Not yet known: whether Kodi passes Stop/Pause to its own player as well as to the
+  add-on's window (it would stop or freeze playback). §10 checks.
+
+### 0.7.1 fixes (2026-12-06, first HDV test of 0.7 on the Sony HVR-A1E)
+
+- **HDV scenes not split, files named by the clock**: no A1 data was read at all.
+  `sony_a1_meta` only accepted A1 packets with payload_unit_start set and then skipped a
+  pointer field. dvgrab (`HDVPacket::pointer_field`) skips the pointer field only when
+  PUSI is set and otherwise reads from the payload start. `tools/fake_scenes.py` built
+  packets with PUSI and a pointer field, so the 0.4 box check passed. Now read like dvgrab.
+  That alone didn't fix it: see 0.7.2.
+- **Stop while recording exited and left dvgrab, the MKV writer and the record
+  indicator running**: Kodi acts on Stop (and Pause, FF/REW) itself as well as passing
+  it to the add-on's window (`Window::OnAction` returns the base window's result, so the
+  key falls through to the app). Kodi stopped its playback, which read as the user
+  leaving; the live phase then restarted playback into the stopping tape, and on exit
+  Kodi's `Player.stop()` blocked for good, before the capture was stopped. Now:
+  - Kodi stopping playback within 2 s of a tape button isn't an exit.
+  - After a tape button the add-on stops Kodi's playback itself and starts it afresh
+    when the tape sends again (clears any pause or speed change Kodi made).
+  - Kodi ending playback no longer restarts it at once: the add-on waits for data, and
+    data from a tape that halted under 2.5 s ago isn't shown (its last packets), only
+    data that keeps coming (a paused DV camera's stills).
+  - On exit, recording and capture stop before Kodi is asked to stop, and that request
+    runs in a thread with a 5 s limit.
+
+### 0.7.2 (2026-12-06): A1 as the HVR-A1E really sends it (T2 answered for Sony)
+
+Raw `dvgrab -noavc -format hdv -` capture, 20 s, tape driven with `firewire.py cmd`:
+- PMT: 0x02 video 0x810, 0x03 audio 0x814, 0xA0 0x815, 0xA1 0x811. PAT/PMT PID 0x81.
+- A1: one packet per GOP (169 in 20 s), **AFC 3** (62-byte adaptation field of stuffing),
+  PUSI set, payload a **PES packet** `00 00 01 BF` (private stream 2), no pointer field.
+  The fields count from the payload start (bit 0 = the first `00`). dvgrab lands on the
+  same byte only by accident: it treats the adaptation length as a pointer field, then
+  reads the PES's first byte (0) as the adaptation length.
+- Fix: skip a pointer field only for PUSI packets that don't start with a PES start code.
+  Golden test with a real packet (`REAL_A1`); `fake_scenes.py` now builds the real layout.
+- Result: all 169 A1 packets give timecode + recording date (tape shot 2026-12-03); two
+  scene starts. Through `DvgrabCapture` (`cat`): three `.mkv` named
+  `2026-12-03_115845/115914/115934`, each starting on an I-frame, tags and `.srt` right.
+  **Frame grabs either side of both cuts show the scene change exactly at the cut**: the
+  scene flag arrives in the GOP of the new scene's first picture. JVC: still unknown.
+
+
+### 0.7.3 (2026-12-06): counter reset ~0.5 s after the cut on screen (HDV)
+
+The HDV recorder holds a GOP until the next one starts, so a split is decided ~0.48 s
+after the new scene's data arrived, and the supervisor restarted the clip counter from
+then; the display delay was added on top. Now the recorder notes when each GOP started
+arriving (`clip_since`, time.monotonic), the supervisor counts the clip from there and
+rewrites the counter history from that moment, so the delayed counter resets with the
+picture. DV splits per frame, so it was already on time. A reported start more than 3 s
+back is ignored. If a small offset remains, it's the latency estimate (Kodi's position 0
+is its first decoded picture, slightly after it started receiving): set the delay by hand.
+
+### 0.7.4 (2026-12-06): Kodi froze when an HDV tape ran into DVCAM
+
+kodi.log showed a deadlock inside Kodi: the add-on stopped playback 1.2 s after play(),
+just as Kodi had probed the new HDV stream. Kodi's main thread waited in CloseFile for
+the player thread, which was waiting for the main thread to switch the display to
+1080/50 Hz (the previous DV tape was NTSC, 60 Hz). Nothing the add-on does afterwards
+can recover that, so it must not stop Kodi in that window.
+
+- Every Kodi stop goes through `stop_kodi()`. If Kodi is playing but has no picture yet,
+  and it was fed data within `OPEN_SETTLE_S` (3 s), wait (up to `OPEN_GRACE_S`, 10 s) for
+  the picture, then stop. Without recent data Kodi is blocked reading, and a stop is safe,
+  so a tape paused before the picture appears still stops Kodi at once.
+- At exit, the capture is stopped first (as before), with its last data time passed on.
+- `Player.stop_quietly()` in default.py runs in a thread, joined for at most 6 s, so even
+  a Kodi that hangs can't keep the add-on from closing the recording and the overlay.
+- Tests: `FreezingKodi` fake, which logs `kodi.frozen` if stopped between probing and the
+  picture: a format switch, a pause and an exit 1.2 s after play().
+- Setting: "Adjust display refresh rate" should be Always (an earlier hung session had
+  left it at On start).
+
+### 0.7.5 (2026-12-07): froze again, HDV -> DV just after Kodi began opening HDV
+
+kodi.old.log (22:37): OpenFile 40.04; the tape went back to DV at 41.06 and HDV data
+stopped; 0.7.4's rule (stop once no data for 3 s, taking Kodi to be blocked reading) let
+the stop through at 43.83; Kodi was still probing its buffer and switched to 50 Hz at
+43.89 on the player thread: the same deadlock. Kodi probes HDV for ~3.8 s.
+
+- `stop_kodi()` now waits for the picture whatever the data does, up to `OPEN_GRACE_S`.
+- A second DV/HDV switch within `FLAP_WINDOW_S` (20 s) ends the session: log
+  "giving up", notification "Tape keeps changing format (DV/HDV): stopped". Each switch
+  restarts Kodi and the recording; a tape with DV recorded over HDV isn't worth following.
+- `FreezingKodi` now probes from its buffer (PROBE_S 3.8 s after its first data); its
+  test for this case fails with the 0.7.4 rule.
+- Logs moved to /var/tmp (kept across the reboot a frozen Kodi needs); the previous
+  session's log is kept as firewire-live.old.log.
+- Not covered: Kodi also acts on the remote's Stop itself. Pressed while Kodi is opening,
+  Kodi's own stop can deadlock it in the same way, and the add-on can't prevent that.
+  Turning "Adjust display refresh rate" off for the session would remove the switch
+  altogether, at the cost of a juddery preview when the format's rate differs from the GUI's.
+
+### 0.7.6 (2026-12-07): froze on exit after giving up; refresh switching off for the session
+
+kodi.log 14:07: the HDV capture fed Kodi ~1 s (OpenFile 24.34), the tape went back to
+DV, the add-on gave up (25.39), restored the refresh setting (25.64), stopped the capture
+and waited 10 s for a picture. Kodi was still probing, with nothing more to read. The stop
+at 35.39 aborted the probe; the player thread went on to open the stream, switched to
+50 Hz (35.48) and waited for the main thread, which was in CloseFile: frozen.
+
+So a stop at any point while Kodi is opening can freeze it, and waiting can't always help
+(no more data may come). Kodi 21 source (VideoPlayer.cpp OpenVideoStream,
+RenderManager.cpp) does the switch only if `videoplayer.adjustrefreshrate` isn't Off.
+
+- The session now sets the setting to Off (was On start); the preview plays at the GUI's
+  rate. This also covers Kodi's own Stop button, which the add-on can't intercept.
+- The setting is restored after the last Kodi stop, not before.
+- `stop_kodi()` still waits for the picture (in case the setting couldn't be changed).
+- Fakes: `World.switching` (set by the fake Refresh); `FreezingKodi` freezes when stopped
+  while opening with switching on.
+
+### 0.7.7 (2026-12-07): Stop while the picture was starting exited
+
+0.7.6 on the box, 14:18:53: tape play, data at 52.05, Kodi OpenFile at 52.25, Stop at
+53.39. While Kodi opens a stream its window has the remote, so the button went to Kodi
+alone (CloseFile on Kodi's main thread; no action reached the add-on). The add-on took
+an unexpected Kodi stop as the user leaving and exited, without logging why. (Kodi didn't
+freeze: refresh switching was off.)
+
+- An unexpected Kodi stop (no tape button in the last 2 s) is now taken as the Stop
+  button: stop the tape if it's moving, exit if it's stopped. Logged "Kodi stopped
+  playback (Stop button): treating it as Stop". If the add-on then hears the same Stop
+  within 2 s, it's dropped ("already acted on").
+- Back logs "Back pressed: exit"; every exit now has a reason in the log.
+- `stop_kodi()` no longer waits for the picture when refresh switching is confirmed off
+  (`RefreshRateLock.off`, read back after setting it): a give-up exit takes ~0 s, not 10.
+  The wait remains for when the setting didn't take.
+- Tests: the freeze scenarios run with switching off and with it stuck on;
+  `check_stop_while_recording` now asserts the first Stop didn't exit (a mutant that
+  counted Kodi's reaction as a second Stop exited early and passed).
+- For 0.8: confirm dialog before exiting (user request).
+
+### 0.7.8 (2026-12-07): stop the tape when giving up
+
+0.7.7 confirmed on the box (Stop while the picture starts; give-up exit with recording
+armed). User request: when the add-on gives up on a tape that keeps changing format, stop
+the tape too, so it doesn't play on unattended. `stop_tape()` sends AV/C stop if the tape
+is moving; other exits (Back, Stop) are unchanged.

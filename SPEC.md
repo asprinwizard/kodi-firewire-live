@@ -87,7 +87,7 @@ Kodi handles everything else:
   output on each playback start (and, with *Always*, back on each stop). Every
   switch blanks the capture device for a second or two, and the add-on restarts
   playback on every tape format change. For the session the add-on sets the
-  setting to *On start* (switch once, stay). It restores the user's value on exit,
+  setting to *Off* (0.7.6: a stop while Kodi switches the display freezes Kodi). It restores the user's value on exit,
   before the final stop so the GUI rate comes back. The original value is saved to
   `addon_data/…/saved_adjustrefreshrate` so a crash can't leave it changed.
   Setting `videoscreen.screenmode` directly over JSON-RPC was tried and rejected:

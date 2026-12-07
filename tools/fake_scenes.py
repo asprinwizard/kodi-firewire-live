@@ -7,8 +7,9 @@ numbers, each with its own recording date.
 
   python3 fake_scenes.py IN.m2t OUT.m2t GOP [GOP ...]
 
-The layouts are the ones tapemeta.py reads, so this checks the plumbing
-(stripping, GOP cuts, files, names, tags) on real video, not the layouts.
+The A1 packet is built like a real Sony HVR-A1E one (checked against a raw
+capture, tests/test_clips.py REAL_A1), but the bit layout is tapemeta.py's own,
+so this checks the plumbing (stripping, GOP cuts, files, names, tags).
 """
 import datetime
 import sys
@@ -38,7 +39,10 @@ def set_bits(buf, off, n, value):
 
 
 def a1_packet(cc, tc, recorded, scene):
-    d = bytearray(b"\xff" * 183)
+    """As the Sony HVR-A1E sends it: an adaptation field (62 bytes of stuffing),
+    then a PES packet (00 00 01 BF) whose first byte is bit 0 of the layout."""
+    d = bytearray(b"\xff" * 121)
+    d[0:4] = b"\x00\x00\x01\xbf"
     h, m, s, f = tc
     for off, n, v in ((322, 6, h), (313, 7, m), (305, 7, s), (298, 6, f),
                       (352, 8, recorded.year - 2000), (347, 5, recorded.month),
@@ -46,7 +50,8 @@ def a1_packet(cc, tc, recorded, scene):
                       (377, 7, recorded.minute), (369, 7, recorded.second)):
         set_bits(d, off, n, bcd(v))
     set_bits(d, 394, 1, 0 if scene else 1)
-    return bytes([0x47, 0x40 | A1_PID >> 8, A1_PID & 0xFF, 0x10 | cc]) + b"\x00" + bytes(d)
+    adaptation = bytes([62, 0x00]) + b"\xff" * 61
+    return bytes([0x47, 0x40 | A1_PID >> 8, A1_PID & 0xFF, 0x30 | cc]) + adaptation + bytes(d)
 
 
 def patch_pmt(pkt):

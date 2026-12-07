@@ -37,6 +37,8 @@ import tapemeta  # noqa: E402
 TS_PACKET = 188
 UDP_PAYLOAD = TS_PACKET * 7
 DV_HEADER = b"\x1f\x07\x00"    # DIF header block of sequence 0: a frame starts here
+# Transcoder warnings that are just tape dropouts: counted, not logged.
+NOISE = ("Concealing bitstream errors", "Last message repeated")
 DV_TRANSCODE = ["-c:v", "mpeg2video", "-q:v", "2", "-flags", "+ildct+ilme",
                 "-c:a", "mp2", "-b:a", "256k", "-f", "mpegts"]
 
@@ -218,6 +220,7 @@ class MkvRecorder:
         self._q.put(None)
         self._writer.join()          # also closes ffmpeg's stdin -> EOF -> it finalises
         err = self.proc.stderr.read()  # returns once ffmpeg exits (loglevel error: tiny)
+        self.proc.stderr.close()
         try:
             self.proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
@@ -267,7 +270,11 @@ class Capture:
         self._demux = clips.HdvDemux()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-        self._dest = ("127.0.0.1", port)
+        # Connected, so a send fails while nothing listens: that tells when Kodi
+        # started receiving (for the preview latency).
+        self._sock.connect(("127.0.0.1", port))
+        self.listening_since = None
+        self.noise = 0
         self._stderr = []
         self._clip_base = 0
         self._threads = []
@@ -291,6 +298,9 @@ class Capture:
         for raw in proc.stderr:
             for line in raw.decode(errors="replace").replace("\r", "\n").splitlines():
                 line = line.strip()
+                if any(n in line for n in NOISE):
+                    self.noise += 1
+                    continue
                 if line:
                     self._stderr = (self._stderr + [f"{name}: {line}"])[-20:]
                     self.log(f"{name}: {line}")
@@ -298,9 +308,13 @@ class Capture:
     def _send(self, data):
         for i in range(0, len(data), UDP_PAYLOAD):
             try:
-                self._sock.sendto(data[i:i + UDP_PAYLOAD], self._dest)
+                self._sock.send(data[i:i + UDP_PAYLOAD])
+                if self.listening_since is None:
+                    self.listening_since = time.monotonic()
+            except ConnectionRefusedError:
+                self.listening_since = None    # nobody listening (Kodi not playing)
             except OSError:
-                pass  # nobody listening yet; Kodi catches up from the next PAT
+                pass  # Kodi catches up from the next PAT
 
     def _pump_ts(self, stream, record):
         """MPEG-TS from stream -> Kodi, and to the recorder if record (HDV)."""
@@ -453,6 +467,12 @@ class Capture:
     def recording(self):
         return self._rec is not None
 
+    @property
+    def clip_since(self):
+        """When the current file's first data arrived (time.monotonic)."""
+        rec = self._rec
+        return rec.clip_since if rec is not None else None
+
     # --- lifecycle -------------------------------------------------------
 
     def alive(self):
@@ -495,6 +515,15 @@ class Capture:
         clean = self._stop_procs(timeout)
         for t in self._threads:
             t.join(2)
+        if self.noise:
+            self.log(f"{self.noise} tape dropout warnings from the decoder (not logged)")
+        for _, p in self._procs:
+            for pipe in (p.stdout, p.stderr, p.stdin):
+                try:
+                    if pipe:
+                        pipe.close()
+                except OSError:
+                    pass
         self.stop_recording()
         for t in self._closing:
             t.join(35)
@@ -528,8 +557,9 @@ class FfmpegCapture(Capture):
             self._thread(self._pump_dv, os.fdopen(dv_read, "rb", buffering=0))
 
     def _pump_dv(self, stream):
-        for frame in self._frames(stream):
-            self._record_frame(frame)
+        with stream:
+            for frame in self._frames(stream):
+                self._record_frame(frame)
 
 
 class DvgrabCapture(Capture):

@@ -71,10 +71,12 @@ class TestDvgrabCapture(unittest.TestCase):
         self.assertEqual(mkvs, ["2007-06-14_101503.mkv", "2007-06-14_110000.mkv"])
         self.assertEqual(cap.clips, 2)
         for name in mkvs:
-            data = open(os.path.join(out, name), "rb").read()
+            with open(os.path.join(out, name), "rb") as f:
+                data = f.read()
             pids = {tapemeta.ts_pid(data[i:i + 188]) for i in range(0, len(data), 188)}
             self.assertFalse(pids & {A0, A1}, "Sony's private streams stripped")
-        args = open(os.path.join(out, mkvs[1] + ".args")).read().split("\n")
+        with open(os.path.join(out, mkvs[1] + ".args")) as f:
+            args = f.read().split("\n")
         self.assertIn("DATE_RECORDED=2007-06-14 11:00:00", args)
         self.assertIn("TIMECODE=00:00:02:00", args)
         self.assertEqual(args[args.index("-map") + 1], "0:v")

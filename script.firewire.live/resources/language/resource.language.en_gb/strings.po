@@ -254,3 +254,47 @@ msgstr ""
 msgctxt "#30063"
 msgid "Saves an .srt next to each recording showing the date and time it was filmed. Kodi shows it when the file (or its converted .mp4) plays. Only for tapes that carry a date (DV via dvgrab, Sony/Canon HDV)."
 msgstr ""
+
+msgctxt "#30064"
+msgid "A folder per camera"
+msgstr ""
+
+msgctxt "#30065"
+msgid "Save each camera's recordings in its own folder, named from its make and model (e.g. Panasonic AG-DVX100B)."
+msgstr ""
+
+msgctxt "#30066"
+msgid "Delay the counter to match the picture"
+msgstr ""
+
+msgctxt "#30067"
+msgid "Automatic"
+msgstr ""
+
+msgctxt "#30068"
+msgid "Off"
+msgstr ""
+
+msgctxt "#30069"
+msgid "1 second"
+msgstr ""
+
+msgctxt "#30070"
+msgid "2 seconds"
+msgstr ""
+
+msgctxt "#30071"
+msgid "3 seconds"
+msgstr ""
+
+msgctxt "#30072"
+msgid "4 seconds"
+msgstr ""
+
+msgctxt "#30073"
+msgid "5 seconds"
+msgstr ""
+
+msgctxt "#30074"
+msgid "The picture runs a few seconds behind the tape. Delaying the counter by the same amount makes it restart when a new scene appears on screen, not before. Automatic measures the delay."
+msgstr ""

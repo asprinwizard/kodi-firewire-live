@@ -23,7 +23,7 @@ import convert  # noqa: E402
 
 PROFILE = xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
 QUEUE_DIR = os.path.join(PROFILE, "queue")
-LOG_FILE = "/tmp/firewire-live-convert.log"
+LOG_FILE = "/var/tmp/firewire-live-convert.log"
 ACTIVE_PROPERTY = "firewire_live.active"
 TICK_S = 2
 

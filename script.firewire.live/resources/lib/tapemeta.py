@@ -186,9 +186,21 @@ def _bits(data, offset, length):
     return value
 
 
+def a1_data(pkt):
+    """Where the A1 fields start. The Sony HVR-A1E sends A1 as a PES packet
+    (00 00 01 BF, private stream 2) after an adaptation field: the fields
+    count from the payload start, PUSI set but no pointer field (checked on
+    a raw capture, SPEC-0.3 0.7.2). A PSI-style packet (PUSI, no start code)
+    has a pointer field first."""
+    payload = ts_payload(pkt)
+    if pkt[1] & 0x40 and payload and not payload.startswith(b"\x00\x00\x01"):
+        return payload[1 + payload[0]:]
+    return payload
+
+
 def sony_a1_meta(pkt):
     """Meta from one Sony private A1 packet, or None if it carries nothing."""
-    data = psi_section(pkt)
+    data = a1_data(pkt)
     if len(data) < 50:
         return None
     f = lambda off, n: _bits(data, off, n)
